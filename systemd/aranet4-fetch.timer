@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically fetch new measurements from the Aranet4 sensor
+
+[Timer]
+OnBootSec=1min
+OnCalendar=*-*-* 00/3:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

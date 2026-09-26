@@ -78,7 +78,9 @@ Dockerfile is available. Remember to pass env variables or update `config.yaml`.
 
 ## Automatic data fetch job
 
-If you want your local db to always be updated, you can setup a cronjob or a launch agent that fetches data automatically every few hours. In MacOS, do as follows:
+If you want your local db to always be updated, you can setup a launch agent (macOS), a systemd timer (Linux) or a cronjob that fetches data automatically every few hours.
+
+### macOS (launchd)
 
 1. Configure absolute paths in `com.diegobit.aranet4-fetch.plist`.
 2. Install LaunchAgent:
@@ -87,5 +89,23 @@ If you want your local db to always be updated, you can setup a cronjob or a lau
    launchctl load ~/Library/LaunchAgents/com.diegobit.aranet4-fetch.plist
    ```
 
-For other platforms, just run `fetch-job.py` periodically however you prefer.
+### Linux (systemd user timer)
+
+1. Configure absolute paths in `systemd/aranet4-fetch.service`.
+2. Install and enable the timer:
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp systemd/aranet4-fetch.service systemd/aranet4-fetch.timer ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now aranet4-fetch.timer
+   ```
+   The fetch runs once on activation and then every 3 hours, catching up on runs missed while the machine was off. To keep it running without an open login session, enable lingering with `loginctl enable-linger $USER`.
+
+### Linux (cron)
+
+Alternatively, add this line to your crontab (`crontab -e`):
+
+```
+0 */3 * * * cd /home/diego/code/aranet4-mcp-server && /home/diego/.local/share/mise/shims/uv run fetch-job.py
+```
 

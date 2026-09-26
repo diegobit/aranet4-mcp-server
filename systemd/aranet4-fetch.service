@@ -1,0 +1,7 @@
+[Unit]
+Description=Fetch new measurements from the Aranet4 sensor
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/diego/code/aranet4-mcp-server
+ExecStart=/home/diego/.local/share/mise/shims/uv run fetch-job.py
