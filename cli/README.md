@@ -1,79 +1,116 @@
-# aranet4-read
+# aranet4 command
 
-A small C reader for the local Aranet4 archive. It prints the latest or oldest N
-measurements as the same markdown table the `get_recent_data` MCP tool returns,
-without starting Python. It opens the database read-only: it never creates or
-changes the database file, and it does not need the MCP server or `config.yaml`.
+Reads the local archive and talks to the sensor, without the MCP server or any other running process.
+It uses the same `config.yaml` and database as the server.
 
-## Build
-
-Needs a C17 compiler and the SQLite 3 development library
-(`sqlite` on Arch, `libsqlite3-dev` on Debian/Ubuntu, already present on macOS).
+## Install
 
 ```bash
-cd cli
-make            # builds ./aranet4-read
-make test       # parity tests against the Python code, on fixtures
-make bench      # timings on a temporary snapshot of ~/aranet4.db (or $DB_PATH)
+uv sync                                       # only needed by fetch, scan and plot
+mkdir -p ~/.local/bin
+ln -s "$PWD/cli/aranet4" ~/.local/bin/aranet4   # run it from the root of the checkout
+aranet4 stats
 ```
 
-## Use
+It needs Python 3.9 or newer on `PATH` and nothing to build. Keep it a symlink, not a copy: the command
+finds `config.yaml`, `src/` and `.venv` through it, and `git pull` updates it.
+
+To let a coding agent use it, link the skill too, in the directory your agent reads:
 
 ```bash
-./aranet4-read ~/aranet4.db              # latest 20, newest first
-./aranet4-read -n 100 ~/aranet4.db       # latest 100
-./aranet4-read -n 10 --oldest ~/aranet4.db
-DB_PATH=~/aranet4.db ./aranet4-read --utc
+ln -s "$PWD/skills/aranet4-cli" ~/.claude/skills/aranet4-cli   # Claude Code
+ln -s "$PWD/skills/aranet4-cli" ~/.agents/skills/aranet4-cli   # Codex and others
 ```
 
-- `-n N`: 1 to 10,000,000, default 20 like the MCP tool.
-- `--oldest`: the first N measurements, oldest first.
-- `--utc`: UTC times, like `use_local_tz: false`. Otherwise the local zone is used,
-  from `TZ` or `/etc/localtime`, as tzlocal does for the server.
-- Only measurements up to the current time are shown, as in `get_recent_data`.
-- With no rows it prints `No data found`, the tool's text, and exits 0.
-  Invalid arguments exit 2; a missing database, table or unreadable value exits 1.
+## Commands
 
-## Why it is fast
+```bash
+aranet4 latest -n 5                                  # newest first, default 20
+aranet4 oldest -n 5 --sensors co2,temperature
+aranet4 range --day yesterday                        # readings, then minimum, mean and maximum
+aranet4 range --last 7d --summary
+aranet4 range --from 2026-12-20T22:00 --to 2026-12-21T08:00 --all
+aranet4 plot co2.png --last 24h --sensors co2
+aranet4 stats
+aranet4 scan                                         # Bluetooth, writes nothing
+aranet4 fetch                                        # Bluetooth, saves new readings
+```
 
-The primary key `(device, timestamp)` is an index sorted by device, then time.
-A plain `ORDER BY timestamp LIMIT N` cannot use it, so SQLite scans and sorts the
-whole table. Inside one read transaction the reader first looks up the smallest
-and largest device in that index. If they are the same non-NULL value, it adds
-`device = ?` and SQLite reads N rows straight from the index. With several
-devices, a NULL device or an empty table it runs the original query. The server's
-`get_recent_data` and `get_data_by_timerange` use the same check in-process
-(`Aranet4Manager._single_device`), with unchanged output.
+- `range` and `plot` take `--day`, `--last` or `--from` with an optional `--to`. A date alone is the start of
+  the day in `--from` and the end of the day in `--to`.
+- `range` prints at most about 100 evenly spaced readings; change it with `--limit N` or `--all`. The summary
+  always uses every reading.
+- With several devices, readings and summaries cover all of them unless you pass `--device NAME`.
+- Reads open the database read-only and never create it. Only `fetch` writes to it, and it skips readings already stored.
+- `scan` tries 3 times, because a 5-second scan sometimes misses a sensor in range. Measurements appear only if
+  "Smart Home integration" is on in the Aranet app.
+- On macOS, the app that runs `fetch` or `scan` needs the Bluetooth permission.
 
-## Results
+## Configuration
 
-Intel Core Ultra 9 185H, Arch Linux, snapshot of 183,690 measurements from one
-device, medians in milliseconds. `make bench` reproduces them; output is checked
-against the original query on every run.
+| Setting | Environment variable, wins over the file | `config.yaml` |
+|---|---|---|
+| Database | `DB_PATH` (or `--db PATH`, which wins over both) | `db_path` |
+| Device name, used by `fetch` | `DEVICE_NAME` | `device_name` |
+| Bluetooth address, used by `fetch` | `DEVICE_MAC` | `device_mac` |
+| Local or UTC times | `USE_LOCAL_TZ` (or `--utc`) | `use_local_tz` |
 
-| Python in the MCP server | before | after |
+The file is `config.yaml` in the checkout that the symlink points to, from any working directory.
+`ARANET4_CONFIG=/path/to/file.yaml` selects another one. A relative `db_path` is relative to the file.
+
+## Output
+
+Text by default. With `--json`, one JSON object on stdout; errors are `{"error": "...", "message": "..."}` on stderr.
+
+```console
+$ aranet4 range --day 2026-12-01 --sensors co2 --limit 2 --json
+{"from": "2026-12-01T00:00:00+01:00", "to": "2026-12-01T23:59:59+01:00",
+ "newest": "2026-12-23T20:55:00+01:00", "newest_age_seconds": 312, "count": 288,
+ "summary": [{"device": "office", "count": 288, "first": "2026-12-01T00:02:00+01:00", "last": "2026-12-01T23:57:00+01:00",
+   "co2": {"min": 480, "min_at": "2026-12-01T06:12:00+01:00", "max": 1310, "max_at": "2026-12-01T16:42:00+01:00", "mean": 812.4}}],
+ "returned": 2, "step": 144,
+ "readings": [{"timestamp": "2026-12-01T00:02:00+01:00", "device": "office", "co2": 620},
+              {"timestamp": "2026-12-01T12:02:00+01:00", "device": "office", "co2": 905}]}
+```
+
+(Line breaks added here.) `newest` and `newest_age_seconds` describe the whole archive, so they tell whether the data is stale.
+`latest` and `oldest` return them with `count` and `readings`; `stats`, `plot` and `fetch` return them with their own fields.
+
+| Exit code | `error` | Meaning |
+|---|---|---|
+| `0` | | Success, including no readings or no devices found |
+| `1` | `internal` | Unexpected error |
+| `2` | `usage` | Wrong arguments |
+| `3` | `config`, `no_database`, `setup` | Configuration file, database path or virtualenv to fix |
+| `4` | `bluetooth` | The sensor or the Bluetooth adapter did not answer; nothing was written |
+| `5` | `database` | SQLite error, for example a locked or damaged file |
+
+## Speed
+
+`aranet4` is one file that reads with Python's standard library. pandas, matplotlib and bleak load only for `fetch`,
+`scan` and `plot`, in a separate process (`_worker.py`) that runs in the project's virtualenv.
+
+With one device, reads filter on it so SQLite takes N rows straight from the `(device, timestamp)` primary key instead of
+sorting the whole table. The server's `get_recent_data` and `get_data_by_timerange` do the same.
+
+Medians in milliseconds on 183,726 readings from one device (Intel Core Ultra 9 185H, Arch Linux, Python 3.14).
+`uv run cli/bench.py` reproduces them on a temporary snapshot.
+
+| Whole process | ms |
+|---|---:|
+| `aranet4 latest` | 60 |
+| `aranet4 range`, 1 day | 64 |
+| `aranet4 range --summary`, 30 days | 79 |
+| `aranet4 stats` | 77 |
+| Python process calling the server's `get_recent_data` | 558 |
+
+| In the MCP server | without the filter | with it |
 |---|---:|---:|
-| `get_recent_data(limit=20)` | 36.7 | 0.25 |
-| `get_recent_data(limit=1000)` | 102.3 | 5.2 |
-| `get_data_by_timerange`, 1 day | 7.1 | 1.6 |
-| `get_data_by_timerange`, 30 days | 17.2 | 11.5 |
+| `get_recent_data(limit=20)` | 36.4 | 0.25 |
+| `get_data_by_timerange`, 1 day | 7.2 | 1.6 |
 
-| Whole process, output to a pipe | latest 20 | oldest 20 | latest 1000 |
-|---|---:|---:|---:|
-| `aranet4-read` | 1.9 | 1.6 | 5.0 |
-| same C without the index check | 37.6 | 11.2 | 92.2 |
-| Python process calling `get_recent_data` | 566 | – | 568 |
+## Tests
 
-The Python process time is almost all imports (pandas, matplotlib, bleak). A
-running MCP server pays them once, so for MCP clients the in-process query is
-what changes; the C reader is for scripts and shells.
-
-## Limits
-
-- If you switch the archive to WAL mode (the server does not), SQLite itself creates
-  `-wal` and `-shm` files next to it on any read, including this one.
-- Output columns are fixed to all sensors; there is no `--sensors` option.
-- A BLOB value, or a timestamp that is not a number, is an error instead of the
-  server's silent "No data found".
-- Ties between devices sharing a timestamp follow SQLite's scan order, as in the
-  server's query.
+```bash
+uv run cli/test_aranet4.py    # fixtures only: no Bluetooth, no real database
+```

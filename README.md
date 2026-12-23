@@ -76,12 +76,27 @@ Dockerfile is available. Remember to pass env variables or update `config.yaml`.
 
   For both, ask to receive a plot to have it generated and displayed.
 
-## Command-line reader in C
+## Command line, without the server
 
-[`cli/aranet4-read`](cli/README.md) prints the latest or oldest N measurements from the local db, in the same format as `get_recent_data`, in a few milliseconds and without Python. It opens the db read-only.
+[`cli/aranet4`](cli/README.md) does the same from a shell or a script: no MCP server, and nothing to build. It uses the same `config.yaml` and database.
 
 ```bash
-cd cli && make && ./aranet4-read -n 20 ~/aranet4.db
+uv sync                                         # only needed by fetch, scan and plot
+ln -s "$PWD/cli/aranet4" ~/.local/bin/aranet4   # from the root of the checkout
+
+aranet4 latest -n 5
+aranet4 range --day yesterday --summary
+aranet4 plot co2.png --last 24h --sensors co2
+aranet4 scan                                    # current values over Bluetooth, writes nothing
+aranet4 fetch                                   # saves new readings in the database
+```
+
+Add `--json` for machine-readable output. Options, JSON fields and exit codes are in [cli/README.md](cli/README.md).
+
+Coding agents can use it through the skill in [`skills/aranet4-cli`](skills/aranet4-cli/SKILL.md). Link it where your agent looks for skills, for example:
+
+```bash
+ln -s "$PWD/skills/aranet4-cli" ~/.claude/skills/aranet4-cli
 ```
 
 ## Automatic data fetch job

@@ -26,6 +26,9 @@ class InvalidDateFormat(Exception):
 class InvalidSensorType(Exception):
     pass
 
+class FetchError(Exception):
+    """The sensor could not be read after all the retries."""
+
 class Aranet4Manager:
     """Handler for Aranet4 device operations."""
 
@@ -251,13 +254,20 @@ class Aranet4Manager:
             print(f"Error getting last timestamp for {device_name}: {e}")
             return None
 
-    async def fetch_new_data(self, num_retries: int = 3, verbose: bool = False) -> str:
+    async def store_new_data(self, num_retries: int = 3, verbose: bool = False) -> dict:
         """
-        Fetch the data stored in the embedded Aranet4 device memory, store in the local database, and return it.
+        Fetch the data stored in the embedded Aranet4 device memory and store it in the local database.
 
         Args:
             num_retries: Number of retry attempts if fetching fails. Default = 3
             verbose: whether to log events. To be set for the background job
+
+        Returns:
+            dict with "column_data" (columns, rows read from the device), "added" (rows that were
+            not in the database yet) and "message" (one-line summary)
+
+        Raises:
+            FetchError: the device could not be read. The database is unchanged.
         """
         if verbose:
             logging.info(f"Start fetching from {self.device_name} into db at {self.db_path}")
@@ -287,7 +297,7 @@ class Aranet4Manager:
                 errors.append(str(e))
                 continue
         if history is None:
-            return (
+            raise FetchError(
                 f"Failed to fetch measurements from '{self.device_name}' with mac '{self.device_mac} in range: ({range_start}, {range_end})\n"
                 f"\n"
                 f"# Errors\n"
@@ -316,17 +326,33 @@ class Aranet4Manager:
                 'INSERT OR IGNORE INTO measurements VALUES(?, ?, ?, ?, ?, ?)', data
             )
             con.commit()
+            added = con.total_changes
 
         fetch_msg = f"Fetched {len(data)} measurements in range: ({range_start}, {range_end}) and added to local sqlite db."
 
         if verbose:
             logging.info(fetch_msg)
 
+        return {"column_data": column_data, "added": added, "message": fetch_msg}
+
+    async def fetch_new_data(self, num_retries: int = 3, verbose: bool = False) -> str:
+        """
+        Fetch the data stored in the embedded Aranet4 device memory, store in the local database, and return it.
+
+        Args:
+            num_retries: Number of retry attempts if fetching fails. Default = 3
+            verbose: whether to log events. To be set for the background job
+        """
+        try:
+            result = await self.store_new_data(num_retries, verbose)
+        except FetchError as e:
+            return str(e)
+
         return (
-            f"{fetch_msg}\n"
+            f"{result['message']}\n"
             f"\n"
             f"# Fetched data\n"
-            f"{self._format_data_as_markdown(column_data, timestamp_idx=1)}\n"
+            f"{self._format_data_as_markdown(result['column_data'], timestamp_idx=1)}\n"
         )
 
     def get_recent_data(self, limit=20, sensors="all", format="markdown") -> (str | tuple | None):
@@ -472,12 +498,13 @@ class Aranet4Manager:
             print(f"Database error: {str(e)}")
             return None
 
-    def _generate_plot(self, column_data):
+    def _generate_plot(self, column_data, filepath=None):
         """
         Generate a plot from column data.
 
         Args:
             column_data: Tuple of (column_names, rows)
+            filepath: where to save the png. Default: a new file in /tmp
 
         Returns:
             str: Path to saved plot or base64 encoded image
@@ -524,11 +551,12 @@ class Aranet4Manager:
             plt.suptitle(f"Aranet4 {', '.join(selected_sensors)} - {date_range}")
             plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
 
-            # Generate a unique filename
-            unique_id = str(uuid.uuid4())[:4]
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"aranet4_plot_{timestamp}_{unique_id}.png"
-            filepath = os.path.join("/tmp", filename)
+            if filepath is None:
+                # Generate a unique filename
+                unique_id = str(uuid.uuid4())[:4]
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                filename = f"aranet4_plot_{timestamp}_{unique_id}.png"
+                filepath = os.path.join("/tmp", filename)
 
             # Save the figure to disk
             plt.savefig(filepath, format='png', dpi=100)

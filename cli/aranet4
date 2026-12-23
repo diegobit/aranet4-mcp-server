@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Read the local Aranet4 archive and talk to the sensor. Requires Python 3.9+.
+
+Reads use only the standard library and open the database read-only. `fetch`, `scan` and
+`plot` need bleak and matplotlib, so they run _worker.py with the project's virtualenv.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+HERE = Path(__file__).resolve().parent  # follows the symlink on PATH
+REPO = HERE.parent
+OK, INTERNAL, USAGE, SETUP, BLUETOOTH, DATABASE = range(6)
+WORKER_EXITS = {"internal": INTERNAL, "setup": SETUP, "bluetooth": BLUETOOTH, "database": DATABASE}
+# name in the CLI -> (database column, text header)
+SENSORS = {
+    "co2": ("CO2", "CO2 ppm"),
+    "temperature": ("temperature", "Temp °C"),
+    "humidity": ("humidity", "Humidity %"),
+    "pressure": ("pressure", "Pressure hPa"),
+}
+EPILOG = """\
+times (local time unless --utc or use_local_tz: false):
+  now, today, yesterday, 2026-12-22, 2026-12-22T09:30, 2026-12-22T09:30:00+01:00
+  A date alone means the start of that day in --from and the end of that day in --to.
+
+exit codes:
+  0 success, also when there are no readings    3 configuration or setup problem
+  1 unexpected error                            4 Bluetooth failure
+  2 wrong arguments                             5 database error
+"""
+
+
+class CLIError(Exception):
+    def __init__(self, exit_code, kind, message):
+        super().__init__(message)
+        self.exit_code, self.kind = exit_code, kind
+
+
+# ---------------------------------------------------------------- configuration
+
+def parse_scalar(text):
+    """One value of config.yaml. The file is a flat mapping, so PyYAML is not needed."""
+    if text[:1] == "'":
+        match = re.fullmatch(r"'((?:[^']|'')*)'\s*(?:#.*)?", text)
+        if match:
+            return match.group(1).replace("''", "'")
+    elif text[:1] == '"':
+        match = re.fullmatch(r'("(?:[^"\\]|\\.)*")\s*(?:#.*)?', text)
+        if match:
+            return json.loads(re.sub(r"\\x(..)", r"\\u00\1", match.group(1)))
+    elif text[:1] not in tuple("[{&*!|>%@`"):
+        value = re.split(r"(?:^|\s)#", text, maxsplit=1)[0].strip()
+        return None if value in ("", "~", "null") else value
+    raise ValueError(text)
+
+
+def load_config(args):
+    path = Path(os.environ.get("ARANET4_CONFIG") or REPO / "config.yaml").expanduser()
+    values = {}
+    if path.is_file():
+        try:
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if not line.strip() or line.lstrip().startswith("#") or line.strip() in ("---", "{}"):
+                    continue
+                match = re.fullmatch(r"(\w+):(?:\s+(.*))?", line)
+                if not match:
+                    raise ValueError(line)
+                values[match.group(1)] = parse_scalar((match.group(2) or "").strip())
+        except OSError as e:
+            raise CLIError(SETUP, "config", f"Cannot read {path}: {e.strerror}.")
+        except UnicodeDecodeError:
+            raise CLIError(SETUP, "config", f"Cannot read {path}: it is not UTF-8.")
+        except ValueError:
+            raise CLIError(SETUP, "config", f"Cannot read line {number} of {path}. Use one `key: value` per line.")
+    elif os.environ.get("ARANET4_CONFIG"):
+        raise CLIError(SETUP, "config", f"ARANET4_CONFIG names a missing file: {path}")
+
+    def setting(key):
+        return os.environ.get(key.upper()) or values.get(key)
+
+    if args.db or os.environ.get("DB_PATH"):
+        db = Path(args.db or os.environ["DB_PATH"]).expanduser()
+    else:  # a relative path in the file is relative to the file, not to the caller
+        db = path.parent / Path(values.get("db_path") or "aranet4.db").expanduser()
+    placeholder = ("", "XXX", None)
+    return {
+        "file": str(path) if path.is_file() else None,
+        "db": Path(os.path.abspath(db)),
+        "device": None if setting("device_name") in placeholder else setting("device_name"),
+        "address": None if setting("device_mac") in placeholder else setting("device_mac"),
+        "utc": args.utc or str(setting("use_local_tz") or "true").lower() != "true",
+    }
+
+
+# ------------------------------------------------------------------------ time
+
+class Clock:
+    def __init__(self, utc):
+        self.utc, self.now = utc, int(time.time())
+
+    def at(self, timestamp):
+        moment = datetime.fromtimestamp(timestamp, timezone.utc)
+        return moment if self.utc else moment.astimezone()
+
+    def show(self, timestamp):
+        return None if timestamp is None else self.at(int(timestamp)).isoformat()
+
+    def epoch(self, moment):
+        if moment.tzinfo is None and self.utc:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return int(moment.timestamp())  # a naive datetime is local time
+
+    def day(self, text):
+        today = self.at(self.now).date()
+        if text in ("today", "yesterday"):
+            return today - timedelta(days=text == "yesterday")
+        return date.fromisoformat(text) if re.fullmatch(r"\d{4}-\d\d-\d\d", text) else None
+
+    def day_bounds(self, day):
+        midnight = datetime(day.year, day.month, day.day)
+        return self.epoch(midnight), self.epoch(midnight + timedelta(days=1)) - 1
+
+    def parse(self, text, end=False):
+        """Epoch seconds. `end` selects the end of the day when the text is only a date."""
+        try:
+            if text == "now":
+                return self.now
+            day = self.day(text)
+            if day:
+                return self.day_bounds(day)[end]
+            match = re.fullmatch(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d(?::\d\d)?)(Z|[+-]\d\d:?\d\d)?", text)
+            if match:
+                zone = (match.group(3) or "").replace("Z", "+00:00")
+                zone = re.sub(r"^([+-]\d\d)(\d\d)$", r"\1:\2", zone)
+                return self.epoch(datetime.fromisoformat(f"{match.group(1)}T{match.group(2)}{zone}"))
+        except (ValueError, OverflowError):
+            pass
+        raise CLIError(USAGE, "usage", f"Invalid time {text!r}. Use now, today, yesterday, YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS][+HH:MM].")
+
+    def span(self, args):
+        """The (start, end) that --day, --last or --from/--to ask for, both included."""
+        if args.to and not args.start:
+            raise CLIError(USAGE, "usage", "--to needs --from.")
+        if args.day:
+            try:
+                day = self.day(args.day)
+            except ValueError:
+                day = None
+            if not day:
+                raise CLIError(USAGE, "usage", f"Invalid day {args.day!r}. Use today, yesterday or YYYY-MM-DD.")
+            return self.day_bounds(day)
+        if args.last:
+            match = re.fullmatch(r"(\d{1,6})([mhdw])", args.last)
+            if not match:
+                raise CLIError(USAGE, "usage", f"Invalid duration {args.last!r}. Use a number and m, h, d or w, like 24h.")
+            return self.now - int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[match.group(2)], self.now
+        start, end = self.parse(args.start), self.parse(args.to or "now", end=True)
+        if start > end:
+            raise CLIError(USAGE, "usage", "The start of the range is after its end.")
+        return start, end
+
+
+# -------------------------------------------------------------------- database
+
+class Archive:
+    """Read-only view of the database, inside one snapshot."""
+
+    def __init__(self, config, clock, device=None):
+        self.path, self.clock = config["db"], clock
+        if not self.path.is_file():
+            source = "--db or DB_PATH" if config["file"] is None else f"--db, DB_PATH or db_path in {config['file']}"
+            raise CLIError(SETUP, "no_database", f"No database at {self.path}. Set it with {source}, or create it with `aranet4 fetch`.")
+        self.con = sqlite3.connect("file:" + quote(str(self.path)) + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            self.con.execute("BEGIN")
+            if not self.con.execute("SELECT 1 FROM sqlite_master WHERE name = 'measurements'").fetchone():
+                raise CLIError(SETUP, "no_database", f"{self.path} has no measurements table. Check db_path.")
+            # With one device, filtering on it lets SQLite walk the (device, timestamp) primary
+            # key and stop after N rows. Same check as Aranet4Manager._single_device.
+            first, last = (self.con.execute(f"SELECT device FROM measurements ORDER BY device {order} LIMIT 1").fetchone()
+                           for order in ("ASC", "DESC"))
+            if device is not None and first and not self.con.execute(
+                    "SELECT 1 FROM measurements WHERE device = ? LIMIT 1", (device,)).fetchone():
+                names = ", ".join(repr(row[0]) for row in self.con.execute("SELECT DISTINCT device FROM measurements"))
+                raise CLIError(USAGE, "usage", f"No device {device!r} in the database. Devices: {names}.")
+            self.several = device is None and first != last
+            self.device = device if device is not None else first[0] if first and not self.several else None
+        except BaseException:
+            self.con.close()
+            raise
+
+    def close(self):
+        self.con.close()
+
+    def rows(self, where, params, order, limit=-1):
+        """(device, timestamp, CO2, temperature, humidity, pressure) rows."""
+        if self.device is not None:
+            where, params = f"device = ? AND {where}", [self.device, *params]
+        columns = ", ".join(column for column, _ in SENSORS.values())
+        return self.con.execute(f"SELECT device, timestamp, {columns} FROM measurements WHERE {where} "
+                                f"ORDER BY timestamp {order} LIMIT ?", [*params, limit]).fetchall()
+
+    def newest(self):
+        """How fresh the data is. Readings dated in the future do not count."""
+        rows = self.rows("timestamp <= ?", [self.clock.now], "DESC", 1)
+        stamp = rows[0][1] if rows else None
+        return {"newest": self.clock.show(stamp),
+                "newest_age_seconds": None if stamp is None else int(self.clock.now - stamp)}
+
+
+def as_readings(rows, sensors, clock):
+    names = list(SENSORS)
+    return [{"timestamp": clock.show(row[1]), "device": row[0], **{s: row[2 + names.index(s)] for s in sensors}}
+            for row in rows]
+
+
+def by_device(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(row[0], []).append(row)
+    return groups
+
+
+def summarize(rows, sensors, clock):
+    out = []
+    for device, group in by_device(rows).items():
+        item = {"device": device, "count": len(group), "first": clock.show(group[0][1]), "last": clock.show(group[-1][1])}
+        for sensor in sensors:
+            column = 2 + list(SENSORS).index(sensor)
+            points = [(row[column], row[1]) for row in group if isinstance(row[column], (int, float))]
+            if not points:
+                item[sensor] = None
+                continue
+            low, high = min(points, key=lambda p: p[0]), max(points, key=lambda p: p[0])
+            item[sensor] = {"min": low[0], "min_at": clock.show(low[1]), "max": high[0], "max_at": clock.show(high[1]),
+                            "mean": round(math.fsum(p[0] for p in points) / len(points), 1)}
+        out.append(item)
+    return out
+
+
+def thin(rows, limit):
+    """Keep one row every `step` of each device, so that at most `limit` remain if possible."""
+    groups = by_device(rows).values()
+    step = 1
+    while sum(math.ceil(len(g) / step) for g in groups) > limit and step < max(map(len, groups)):
+        step += 1
+    kept = [row for group in groups for row in group[::step]]
+    return sorted(kept, key=lambda row: row[1]), step
+
+
+# ---------------------------------------------------------------------- output
+
+def ago(seconds):
+    for size, unit in ((172800, "days"), (7200, "hours"), (120, "minutes")):
+        if seconds >= size:
+            return f"{seconds // {'days': 86400, 'hours': 3600, 'minutes': 60}[unit]} {unit} ago"
+    return f"{seconds} seconds ago"
+
+
+def pretty(stamp):
+    return "-" if stamp is None else stamp.replace("T", " ")
+
+
+def table(header, rows):
+    cells = [["-" if c is None else str(c) for c in row] for row in rows]
+    widths = [max(map(len, column)) for column in zip(header, *cells)]
+    left = [i for i, name in enumerate(header) if name in ("Time", "Device", "", "Address", "Name")]
+    for row in [header, *cells]:
+        print("  ".join(c.ljust(w) if i in left else c.rjust(w) for i, (c, w) in enumerate(zip(row, widths))).rstrip())
+
+
+def print_readings(readings, sensors, several):
+    table(["Time", *(["Device"] if several else []), *(SENSORS[s][1] for s in sensors)],
+          [[pretty(r["timestamp"]), *([r["device"]] if several else []), *(r[s] for s in sensors)] for r in readings])
+
+
+def print_newest(result):
+    if result["newest"] is None:
+        print("The database has no readings.")
+    else:
+        print(f"Newest reading in the database: {pretty(result['newest'])} ({ago(result['newest_age_seconds'])})")
+
+
+# -------------------------------------------------------------------- commands
+
+def cmd_latest(args, config, clock):
+    oldest = args.command == "oldest"
+    with closing(Archive(config, clock, args.device)) as archive:
+        rows = archive.rows("timestamp <= ?", [clock.now], "ASC" if oldest else "DESC", args.n)
+        result = {**archive.newest(), "count": len(rows), "readings": as_readings(rows, args.sensors, clock)}
+
+    def text():
+        if rows:
+            print_readings(result["readings"], args.sensors, archive.several)
+            print()
+        print_newest(result)
+    return result, text
+
+
+def cmd_range(args, config, clock):
+    start, end = clock.span(args)
+    with closing(Archive(config, clock, args.device)) as archive:
+        rows = archive.rows("timestamp >= ? AND timestamp <= ?", [start, end], "ASC")
+        result = {"from": clock.show(start), "to": clock.show(end), **archive.newest(), "count": len(rows),
+                  "summary": summarize(rows, args.sensors, clock)}
+    if not args.summary:
+        kept, step = (rows, 1) if args.all or not rows else thin(rows, args.limit)
+        result.update(returned=len(kept), step=step, readings=as_readings(kept, args.sensors, clock))
+
+    def text():
+        if not rows:
+            print(f"No readings from {pretty(result['from'])} to {pretty(result['to'])}.")
+            return print_newest(result)
+        if not args.summary:
+            print_readings(result["readings"], args.sensors, archive.several)
+            print()
+        for item in result["summary"]:
+            shown = f"{result['returned']} shown, " if not args.summary and result["step"] > 1 else ""
+            name = f"{item['device']}: " if archive.several else ""
+            print(f"{name}{item['count']} readings, {shown}{pretty(item['first'])} to {pretty(item['last'])}")
+            table(["", "Min", "At", "Mean", "Max", "At"],
+                  [[SENSORS[s][1], *(["-"] * 5 if not item[s] else
+                    [item[s]["min"], pretty(item[s]["min_at"]), item[s]["mean"], item[s]["max"], pretty(item[s]["max_at"])])]
+                   for s in args.sensors])
+    return result, text
+
+
+def cmd_stats(args, config, clock):
+    with closing(Archive(config, clock)) as archive:
+        groups = archive.con.execute("SELECT device, COUNT(*), MIN(timestamp), MAX(timestamp) "
+                                     "FROM measurements GROUP BY device").fetchall()
+        result = {"database": str(config["db"]), "config": config["file"], "configured_device": config["device"],
+                  "count": sum(g[1] for g in groups), "first": clock.show(min((g[2] for g in groups), default=None)),
+                  **archive.newest(),
+                  "devices": [{"device": g[0], "count": g[1], "first": clock.show(g[2]), "last": clock.show(g[3])}
+                              for g in groups]}
+
+    def text():
+        print(f"Database: {result['database']}\nConfig: {result['config'] or 'none'}\n"
+              f"Configured device: {result['configured_device'] or 'not set'}\nReadings: {result['count']}")
+        for d in result["devices"]:
+            print(f"  {d['device']}: {d['count']}, {pretty(d['first'])} to {pretty(d['last'])}")
+        print_newest(result)
+    return result, text
+
+
+def cmd_plot(args, config, clock):
+    out = Path(os.path.abspath(Path(args.file).expanduser()))
+    if out.suffix.lower() != ".png":
+        raise CLIError(USAGE, "usage", "The plot file must end in .png.")
+    if not out.parent.is_dir():
+        raise CLIError(USAGE, "usage", f"No directory {out.parent}.")
+    start, end = clock.span(args)
+    with closing(Archive(config, clock, args.device)) as archive:
+        if archive.several:
+            raise CLIError(USAGE, "usage", "The database has several devices. Choose one with --device.")
+        rows = archive.rows("timestamp >= ? AND timestamp <= ?", [start, end], "ASC")
+        result = {"file": None, "from": clock.show(start), "to": clock.show(end), **archive.newest(), "count": len(rows)}
+    if rows:
+        columns = [2 + list(SENSORS).index(s) for s in args.sensors]
+        result["file"] = run_worker(args.json, job="plot", file=str(out), utc=config["utc"],
+                                    columns=["timestamp", *(SENSORS[s][0] for s in args.sensors)],
+                                    rows=[[row[1], *(row[c] for c in columns)] for row in rows])["file"]
+
+    def text():
+        if rows:
+            print(result["file"])
+        else:
+            print(f"No readings from {pretty(result['from'])} to {pretty(result['to'])}, so no plot was written.")
+            print_newest(result)
+    return result, text
+
+
+def cmd_fetch(args, config, clock):
+    missing = [key for key, value in (("device_name", config["device"]), ("device_mac", config["address"])) if not value]
+    if missing:
+        raise CLIError(SETUP, "config", f"Set {' and '.join(missing)} in {config['file'] or REPO / 'config.yaml'}. "
+                       "`aranet4 scan` shows the address of nearby sensors.")
+    if not config["db"].parent.is_dir():
+        raise CLIError(SETUP, "no_database", f"No directory {config['db'].parent} for the database.")
+    done = run_worker(args.json, job="fetch", device=config["device"], address=config["address"], db=str(config["db"]))
+    clock.now = int(time.time())
+    with closing(Archive(config, clock, config["device"])) as archive:
+        rows = archive.rows("timestamp <= ?", [clock.now], "DESC", 1)
+        result = {"database": str(config["db"]), "device": config["device"], "added": done["added"], **archive.newest(),
+                  "reading": as_readings(rows, SENSORS, clock)[0] if rows else None}
+
+    def text():
+        print(f"Added {result['added']} readings to {result['database']}")
+        if rows:
+            print_readings([result["reading"]], SENSORS, False)
+    return result, text
+
+
+def cmd_scan(args, config, clock):
+    result = run_worker(args.json, job="scan", duration=args.duration, attempts=args.attempts)
+
+    def text():
+        if not result["devices"]:
+            return print("No Aranet devices found nearby.")
+        table(["Name", "Address", "RSSI", *(h for _, h in SENSORS.values()), "Battery %", "Age s"],
+              [[d["name"], d["address"], d["rssi"],
+                *((d["reading"] or {}).get(k) for k in (*SENSORS, "battery", "age_seconds"))] for d in result["devices"]])
+    return result, text
+
+
+def run_worker(quiet, **request):
+    """Run one job of _worker.py. With `quiet`, its log is shown only inside an error."""
+    names = (REPO / ".venv" / "bin" / "python", REPO / ".venv" / "Scripts" / "python.exe")
+    python = next(([str(p)] for p in names if p.is_file()), None)
+    if not python:
+        python = ["uv", "run", "--frozen", "--project", str(REPO), "python"]
+    try:
+        done = subprocess.run([*python, str(HERE / "_worker.py")], input=json.dumps(request).encode(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE if quiet else None)
+    except FileNotFoundError:
+        raise CLIError(SETUP, "setup", f"This command needs the project's virtualenv. Install uv and run `uv sync` in {REPO}.")
+    try:
+        reply = json.loads(done.stdout)
+    except ValueError:
+        log = (done.stderr or b"").decode(errors="replace").strip()[-500:]
+        if done.returncode == -signal.SIGABRT and sys.platform == "darwin" and request["job"] != "plot":
+            raise CLIError(BLUETOOTH, "bluetooth", "macOS stopped the Bluetooth access. Allow Bluetooth for the app that "
+                           "runs this command in System Settings > Privacy & Security > Bluetooth.")
+        kind = "setup" if python[0] == "uv" else "internal"
+        raise CLIError(WORKER_EXITS[kind], kind, f"The {request['job']} job stopped with status {done.returncode}. {log}".strip())
+    if "error" in reply:
+        raise CLIError(WORKER_EXITS[reply["error"]], reply["error"], reply["message"])
+    return reply["ok"]
+
+
+# ------------------------------------------------------------------- arguments
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, **kwargs):
+        super().__init__(allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        raise CLIError(USAGE, "usage", f"{message}. See `{self.prog} --help`.")
+
+
+def sensor_list(text):
+    names = [name.strip().lower() for name in text.split(",")]
+    if names == ["all"]:
+        return list(SENSORS)
+    unknown = [name for name in names if name not in SENSORS]
+    if unknown:
+        raise argparse.ArgumentTypeError(f"unknown sensor {unknown[0]!r}, choose from {', '.join(SENSORS)} or all")
+    return list(dict.fromkeys(names))
+
+
+def number(low, high, kind=int):
+    def parse(text):
+        try:
+            value = kind(text)
+        except ValueError:
+            value = None
+        if value is None or not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a number from {low} to {high}")
+        return value
+    return parse
+
+
+def build_parser():
+    def options(default):
+        """Options accepted before or after the command."""
+        group = argparse.ArgumentParser(add_help=False)
+        group.add_argument("--json", action="store_true", default=default(False), help="print one JSON object")
+        group.add_argument("--db", metavar="PATH", default=default(None), help="database to use instead of the configured one")
+        group.add_argument("--utc", action="store_true", default=default(False), help="read and print times in UTC")
+        return group
+
+    parser = Parser(prog="aranet4", description="Read the local Aranet4 archive and talk to the sensor.", epilog=EPILOG,
+                    parents=[options(lambda value: value)], formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = options(lambda value: argparse.SUPPRESS)
+
+    choice = argparse.ArgumentParser(add_help=False)
+    choice.add_argument("--sensors", type=sensor_list, default=list(SENSORS), metavar="LIST",
+                        help="comma-separated: co2, temperature, humidity, pressure (default: all)")
+    choice.add_argument("--device", metavar="NAME", help="only this device (default: every device)")
+
+    span = argparse.ArgumentParser(add_help=False)
+    one = span.add_mutually_exclusive_group(required=True)
+    one.add_argument("--day", metavar="DAY", help="one whole day: today, yesterday or YYYY-MM-DD")
+    one.add_argument("--last", metavar="DURATION", help="up to now: 90m, 24h, 7d, 2w")
+    one.add_argument("--from", dest="start", metavar="TIME", help="start of the range")
+    span.add_argument("--to", metavar="TIME", help="end of the range, with --from (default: now)")
+
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
+
+    def add(name, run, text, *parents):
+        sub = commands.add_parser(name, help=text, description=text, epilog=EPILOG, parents=[*parents, common],
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+        sub.set_defaults(run=run)
+        return sub
+
+    for name, text in (("latest", "Print the latest readings, newest first."), ("oldest", "Print the oldest readings, oldest first.")):
+        add(name, cmd_latest, text, choice).add_argument(
+            "-n", type=number(1, 10_000_000), default=20, metavar="N", help="how many readings (default: 20)")
+    sub = add("range", cmd_range, "Print the readings and the minimum, mean and maximum of a time range.", span, choice)
+    size = sub.add_mutually_exclusive_group()
+    size.add_argument("--limit", type=number(1, 10_000_000), default=100, metavar="N",
+                      help="print at most about N evenly spaced readings (default: 100); the summary uses them all")
+    size.add_argument("--all", action="store_true", help="print every reading")
+    size.add_argument("--summary", action="store_true", help="print only the summary")
+    add("stats", cmd_stats, "Print the database path, the devices, and the first and newest reading.")
+    add("plot", cmd_plot, "Draw a time range in a PNG file, replacing it if it exists.", span, choice).add_argument(
+        "file", metavar="FILE.png")
+    add("fetch", cmd_fetch, "Read new data from the sensor over Bluetooth and save it in the database.")
+    sub = add("scan", cmd_scan, "List nearby Aranet devices over Bluetooth. Writes nothing.")
+    sub.add_argument("--duration", type=number(1, 60, float), default=5.0, metavar="S", help="seconds per scan (default: 5)")
+    sub.add_argument("--attempts", type=number(1, 10), default=3, metavar="N", help="scans before giving up (default: 3)")
+    return parser
+
+
+def main(argv):
+    try:
+        args = build_parser().parse_args(argv)
+        config = load_config(args)
+        try:
+            result, text = args.run(args, config, Clock(config["utc"]))
+        except sqlite3.Error as e:
+            raise CLIError(DATABASE, "database", f"{config['db']}: {e}")
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            text()
+        sys.stdout.flush()
+        return OK
+    except CLIError as e:
+        if "--json" in argv:
+            print(json.dumps({"error": e.kind, "message": str(e)}, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"aranet4: {e}", file=sys.stderr)
+        return e.exit_code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:  # for example `aranet4 latest | head -1`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(OK)
