@@ -156,10 +156,61 @@ async def listen(request):
         await asyncio.sleep(min(max(at + reading.interval - LEAD - time.time(), 0), reading.interval))
 
 
+def serve_latest(request, address):
+    from argparse import Namespace
+    import ipaddress
+    import re
+    import runpy
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    host, _, port = address.partition(":")
+    try:
+        ip = ipaddress.IPv4Address(host)
+        if not (ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10")) or not 0 <= int(port) <= 65535:
+            raise ValueError
+    except ValueError:
+        raise Stop(SETUP, "config", "ARANET4_HTTP requires a loopback or Tailscale IPv4 address and port")
+
+    cli = runpy.run_path(str(HERE / "aranet4"))
+    config = {"db": Path(request["db"]), "file": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 5
+
+        def do_GET(self):
+            match = re.fullmatch(r"/latest(?:\?n=([1-9][0-9]?|100))?", self.path)
+            if not match:
+                self.send_error(404)
+                return
+            args = Namespace(command="latest", device=None, sensors=list(cli["SENSORS"]), n=int(match[1] or 1))
+            try:
+                result, _ = cli["cmd_latest"](args, config, cli["Clock"](request["utc"]))
+            except (sqlite3.Error, cli["CLIError"]):
+                self.send_error(503, "Archive unavailable")
+                return
+            body = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_request(self, *args):
+            pass
+
+    server = ThreadingHTTPServer((host, int(port)), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 def main():
     request = json.loads(sys.argv[1])
     sys.path.insert(0, str(HERE.parent / "src"))
     try:
+        if address := os.environ.get("ARANET4_HTTP"):
+            serve_latest(request, address)
         asyncio.run(listen(request))
     except ImportError as e:
         error = Stop(SETUP, "setup", f"The project virtualenv is incomplete: {e}. Run `uv sync` in the checkout.")

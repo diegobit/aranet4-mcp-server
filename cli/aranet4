@@ -97,6 +97,10 @@ def load_config(args):
     given = args.db or os.environ.get("DB_PATH")
     location = given or values.get("db_path") or "aranet4.db"
     remote = None
+    if location.startswith("http://"):
+        if args.command != "latest":
+            raise CLIError(SETUP, "config", "HTTP supports only latest. Use db_path: ssh://HOST and latest_url.")
+        return {"remote": None, "latest_url": location.rstrip("/"), "utc": args.utc}
     if location.startswith("ssh://"):
         remote = re.fullmatch(r"ssh://((?:[\w.][\w.-]*@)?[\w.][\w.-]*)(?::(\d+))?/?", location)
         if not remote:
@@ -112,6 +116,7 @@ def load_config(args):
         "file": str(path) if path.is_file() else None,
         "db": Path(os.path.abspath(db)),
         "remote": remote and remote.groups(),
+        "latest_url": None if given else setting("latest_url"),
         "device": None if setting("device_name") in placeholder else setting("device_name"),
         "address": None if setting("device_mac") in placeholder else setting("device_mac"),
         "utc": args.utc or str(setting("use_local_tz") or "true").lower() != "true",
@@ -308,6 +313,29 @@ def print_newest(result):
 
 
 # -------------------------------------------------------------------- commands
+
+def http_latest(args, url):
+    if not url.startswith("http://"):
+        raise CLIError(SETUP, "config", "Use http://HOST:PORT/latest for latest_url.")
+    if not url.endswith("/latest"):
+        url = url.rstrip("/") + "/latest"
+    try:
+        raw = subprocess.check_output(["curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "5",
+                                       f"{url}?n={args.n}"], stderr=subprocess.PIPE)
+        result = json.loads(raw)
+        rows = result["readings"]
+        if not isinstance(rows, list) or result["count"] != len(rows) or "newest_age_seconds" not in result:
+            raise ValueError("Invalid latest response")
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as e:
+        raise CLIError(REMOTE, "remote", f"Cannot read {url}: {e}")
+
+    def text():
+        if rows:
+            print_readings(rows, args.sensors, len({r["device"] for r in rows}) > 1)
+            print()
+        print_newest(result)
+    return result, text
+
 
 def cmd_latest(args, config, clock):
     oldest = args.command == "oldest"
@@ -664,7 +692,14 @@ def main(argv):
         args = build_parser().parse_args(argv)
         config = load_config(args)
         try:
-            if not config["remote"] or args.command == "scan":
+            url = config.get("latest_url") if args.command == "latest" else None
+            if url and (args.device or args.n > 100 or args.sensors != list(SENSORS) or config["utc"]):
+                if "db" not in config:
+                    raise CLIError(USAGE, "usage", "HTTP supports 1–100 readings without filters or --utc.")
+                url = None
+            if url:
+                result, text = http_latest(args, url)
+            elif not config["remote"] or args.command == "scan":
                 result, text = args.run(args, config, Clock(config["utc"]))
             elif args.command == "listen":
                 host = config["remote"][0]

@@ -178,6 +178,27 @@ class Reads(Case):
         self.rows[5] = ("caffè", self.rows[5][1], None, 41, None, None)
         self.future = ("caffè", int(time.time()) + 86400 * 365, 25.0, 50, 1000.0, 5000)
 
+    def test_http_latest(self):
+        import _listen
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+
+        self.make(self.rows)
+        request = {"db": str(self.db), "utc": False}
+        with self.assertRaises(_listen.Stop):
+            _listen.serve_latest(request, "0.0.0.0:8765")
+        server = _listen.serve_latest(request, "127.0.0.1:0")
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/latest"
+        with urlopen(url, timeout=3) as response:
+            self.assertEqual(json.load(response)["count"], 1)
+        result = self.ok("latest", "--db", url, "-n", 2)
+        self.assertEqual([row["co2"] for row in result["readings"]], [799, 798])
+        with self.assertRaises(HTTPError) as error:
+            urlopen(url + "?n=101", timeout=3)
+        self.assertEqual(error.exception.code, 404)
+
     def test_latest_and_oldest(self):
         self.make([*self.rows, self.future])
         before = self.db.read_bytes()

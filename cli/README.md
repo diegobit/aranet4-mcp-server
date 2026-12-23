@@ -100,6 +100,22 @@ unchanged. No second archive is created here.
 - Times follow the time zone and `use_local_tz` of this machine. `stats` shows `host`, and its paths are on that machine.
 - The MCP server and `fetch-job.py` do not support `ssh://`: they stop with an error and create nothing.
 
+## Latest readings over HTTP
+
+Set `ARANET4_HTTP=TAILSCALE_IP:8765` on the machine running `aranet4 listen`, using its own Tailscale IPv4
+address. For systemd, put `Environment=ARANET4_HTTP=TAILSCALE_IP:8765` under `[Service]` in a drop-in and
+restart the service. HTTP is off by default. Only loopback and 100.64.0.0/10 addresses are accepted.
+Anyone who can reach the port can read the data. Restrict access with Tailscale policies.
+
+`curl --noproxy '*' -fsS http://TAILSCALE_IP:8765/latest` returns the JSON of `latest -n 1 --json`.
+Use `/latest?n=20` for more rows (maximum 100). Times follow the listener's configuration.
+Each request reads SQLite without contacting the sensor.
+
+On the client, keep `db_path: ssh://HOST` and add `latest_url: http://TAILSCALE_IP:8765/latest`.
+The CLI uses curl for unfiltered `latest` up to 100 rows. Filters, UTC, larger queries and other archive
+commands still use the configured database. An explicit `--db` or `DB_PATH` overrides both settings.
+Use `aranet4 latest --db http://TAILSCALE_IP:8765 -n 1` for a single HTTP query.
+
 ## Output
 
 Text by default. With `--json`, one JSON object on stdout (`listen` prints one per measurement); errors are `{"error": "...", "message": "..."}` on stderr.
