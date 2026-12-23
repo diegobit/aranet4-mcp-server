@@ -595,7 +595,7 @@ class Gaps(Case):
 class Listen(Case):
     """aranet4 listen, with a sensor that measures every 4 seconds."""
 
-    def start(self, mode="live", rows=(), *args):
+    def start(self, mode="live", rows=(), *args, env=None):
         fake = self.tmp / "fake"
         fake.mkdir()
         (fake / "sitecustomize.py").write_text(FAKE_BLUETOOTH)
@@ -603,7 +603,7 @@ class Listen(Case):
         self.log.touch()
         self.make(rows)
         env = {**os.environ, **ROME, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(fake), "FAKE_LOG": str(self.log), "FAKE_BLE": mode,
-               "DB_PATH": str(self.db), "DEVICE_NAME": "a", "DEVICE_MAC": "AA:BB"}
+               "DB_PATH": str(self.db), "DEVICE_NAME": "a", "DEVICE_MAC": "AA:BB", **(env or {})}
         process = subprocess.Popen([PYTHON, str(HERE / "aranet4"), "listen", "--json", *args], env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
         self.addCleanup(lambda: (process.kill(), process.communicate()))
@@ -631,6 +631,43 @@ class Listen(Case):
                          {"device": "a", "co2": 800, "temperature": 20.5, "humidity": 48, "pressure": 1010.5, "battery": 90, "rssi": -50, "added": True})
         self.assertEqual(self.stored(), [(t, 800, 20.5, 48, 1010.5) for t in times])
         self.assertEqual(self.log.read_text(), "")  # it never connected to the sensor
+
+    def test_saves_without_the_http_address(self):
+        process = self.start(env={"ARANET4_HTTP": "100.64.0.1:8765"})  # a Tailscale address of no machine here
+        self.assertTrue(all(json.loads(process.stdout.readline())["added"] for _ in range(2)))
+        notes = self.stop(process)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("HTTP is not available on 100.64.0.1:8765", notes[0])
+        self.assertEqual(len(self.stored()), 2)
+
+    def test_http_starts_when_the_address_is_available(self):
+        import contextlib
+        import io
+        import socket
+        from unittest import mock
+        from urllib.request import urlopen
+
+        import _listen
+        self.make([("a", int(time.time()), 20.0, 40, 1000.0, 500)])
+        servers, serve = [], _listen.serve_latest
+        notes = io.StringIO()
+        with socket.socket() as busy, mock.patch.object(_listen, "HTTP_AGAIN", 0.1), contextlib.redirect_stderr(notes), \
+                mock.patch.object(_listen, "serve_latest", lambda *args: servers.append(serve(*args))):
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            address = f"127.0.0.1:{busy.getsockname()[1]}"
+            _listen.keep_serving({"db": str(self.db), "utc": False, "json": False}, address)
+            time.sleep(0.5)
+            self.assertEqual(servers, [])
+            busy.close()
+            limit = time.monotonic() + 10
+            while "now available" not in notes.getvalue() and time.monotonic() < limit:
+                time.sleep(0.05)
+        self.addCleanup(servers[0].server_close)
+        self.addCleanup(servers[0].shutdown)
+        with urlopen(f"http://{address}/latest", timeout=3) as response:
+            self.assertEqual(json.load(response)["readings"][0]["co2"], 500)
+        self.assertEqual(len(notes.getvalue().splitlines()), 2)
 
     def test_ignores_a_repeated_broadcast(self):
         process = self.start("live-stale")

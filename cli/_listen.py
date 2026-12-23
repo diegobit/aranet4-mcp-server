@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ WINDOW = 20         # and stop after this many without it
 SILENCE = 15 * 60   # give up when nothing arrives for this long
 FETCH_TIMEOUT = 10 * 60
 FETCH_AGAIN = 3600  # after a failed connection
+HTTP_AGAIN = 30     # after the HTTP address was not available
 
 
 class Stop(Exception):
@@ -161,7 +163,6 @@ def serve_latest(request, address):
     import ipaddress
     import re
     import runpy
-    import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     host, _, port = address.partition(":")
@@ -205,12 +206,36 @@ def serve_latest(request, address):
     return server
 
 
+def keep_serving(request, address):
+    """Start serve_latest, now or as soon as the address is available.
+
+    Tailscale can start after this process, or stay off. Saving measurements must not depend on it.
+    """
+    def note(message):
+        print(json.dumps({"note": message}, ensure_ascii=False) if request["json"] else message, file=sys.stderr, flush=True)
+
+    def retry():
+        while True:
+            time.sleep(HTTP_AGAIN)
+            try:
+                serve_latest(request, address)
+            except OSError:
+                continue
+            return note(f"HTTP is now available on {address}.")
+
+    try:
+        serve_latest(request, address)
+    except OSError as e:
+        note(f"HTTP is not available on {address}: {e.strerror}. Measurements are saved anyway. Trying again every {HTTP_AGAIN} seconds.")
+        threading.Thread(target=retry, daemon=True).start()
+
+
 def main():
     request = json.loads(sys.argv[1])
     sys.path.insert(0, str(HERE.parent / "src"))
     try:
         if address := os.environ.get("ARANET4_HTTP"):
-            serve_latest(request, address)
+            keep_serving(request, address)
         asyncio.run(listen(request))
     except ImportError as e:
         error = Stop(SETUP, "setup", f"The project virtualenv is incomplete: {e}. Run `uv sync` in the checkout.")
