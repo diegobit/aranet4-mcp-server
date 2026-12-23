@@ -3,12 +3,14 @@
 
 Reads use only the standard library and open the database read-only. `fetch`, `scan` and
 `plot` need bleak and matplotlib, so they run _worker.py with the project's virtualenv.
+With `db_path: ssh://HOST` the command runs on HOST, where the database is; only `scan` stays local.
 """
 import argparse
 import json
 import math
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -21,7 +23,7 @@ from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent  # follows the symlink on PATH
 REPO = HERE.parent
-OK, INTERNAL, USAGE, SETUP, BLUETOOTH, DATABASE = range(6)
+OK, INTERNAL, USAGE, SETUP, BLUETOOTH, DATABASE, REMOTE = range(7)
 WORKER_EXITS = {"internal": INTERNAL, "setup": SETUP, "bluetooth": BLUETOOTH, "database": DATABASE}
 # name in the CLI -> (database column, text header)
 SENSORS = {
@@ -39,6 +41,7 @@ exit codes:
   0 success, also when there are no readings    3 configuration or setup problem
   1 unexpected error                            4 Bluetooth failure
   2 wrong arguments                             5 database error
+  6 the machine in db_path: ssh://HOST did not answer
 """
 
 
@@ -90,14 +93,24 @@ def load_config(args):
     def setting(key):
         return os.environ.get(key.upper()) or values.get(key)
 
-    if args.db or os.environ.get("DB_PATH"):
-        db = Path(args.db or os.environ["DB_PATH"]).expanduser()
-    else:  # a relative path in the file is relative to the file, not to the caller
-        db = path.parent / Path(values.get("db_path") or "aranet4.db").expanduser()
+    given = args.db or os.environ.get("DB_PATH")
+    location = given or values.get("db_path") or "aranet4.db"
+    remote = None
+    if location.startswith("ssh://"):
+        remote = re.fullmatch(r"ssh://((?:[\w.][\w.-]*@)?[\w.][\w.-]*)(?::(\d+))?/?", location)
+        if not remote:
+            raise CLIError(SETUP, "config", f"Invalid database {location!r}. Use ssh://[USER@]HOST[:PORT]; "
+                           "the path comes from the configuration on that machine.")
+        if os.environ.get("ARANET4_REMOTE_HOST"):
+            raise CLIError(SETUP, "config", f"The configuration on this machine sends the command on to {location}. "
+                           "Set db_path to a file here.")
+    # A relative path in the file is relative to the file, not to the caller.
+    db = Path(location).expanduser() if given else path.parent / Path(location).expanduser()
     placeholder = ("", "XXX", None)
     return {
         "file": str(path) if path.is_file() else None,
         "db": Path(os.path.abspath(db)),
+        "remote": remote and remote.groups(),
         "device": None if setting("device_name") in placeholder else setting("device_name"),
         "address": None if setting("device_mac") in placeholder else setting("device_mac"),
         "utc": args.utc or str(setting("use_local_tz") or "true").lower() != "true",
@@ -341,13 +354,15 @@ def cmd_stats(args, config, clock):
     with closing(Archive(config, clock)) as archive:
         groups = archive.con.execute("SELECT device, COUNT(*), MIN(timestamp), MAX(timestamp) "
                                      "FROM measurements GROUP BY device").fetchall()
-        result = {"database": str(config["db"]), "config": config["file"], "configured_device": config["device"],
+        result = {"host": os.environ.get("ARANET4_REMOTE_HOST"), "database": str(config["db"]), "config": config["file"], "configured_device": config["device"],
                   "count": sum(g[1] for g in groups), "first": clock.show(min((g[2] for g in groups), default=None)),
                   **archive.newest(),
                   "devices": [{"device": g[0], "count": g[1], "first": clock.show(g[2]), "last": clock.show(g[3])}
                               for g in groups]}
 
     def text():
+        if result["host"]:
+            print(f"Host: {result['host']}")
         print(f"Database: {result['database']}\nConfig: {result['config'] or 'none'}\n"
               f"Configured device: {result['configured_device'] or 'not set'}\nReadings: {result['count']}")
         for d in result["devices"]:
@@ -356,12 +371,17 @@ def cmd_stats(args, config, clock):
     return result, text
 
 
-def cmd_plot(args, config, clock):
+def plot_file(args):
     out = Path(os.path.abspath(Path(args.file).expanduser()))
     if out.suffix.lower() != ".png":
         raise CLIError(USAGE, "usage", "The plot file must end in .png.")
     if not out.parent.is_dir():
         raise CLIError(USAGE, "usage", f"No directory {out.parent}.")
+    return out
+
+
+def cmd_plot(args, config, clock):
+    out = plot_file(args)
     start, end = clock.span(args)
     with closing(Archive(config, clock, args.device)) as archive:
         if archive.several:
@@ -374,13 +394,15 @@ def cmd_plot(args, config, clock):
                                     columns=["timestamp", *(SENSORS[s][0] for s in args.sensors)],
                                     rows=[[row[1], *(row[c] for c in columns)] for row in rows])["file"]
 
-    def text():
-        if rows:
-            print(result["file"])
-        else:
-            print(f"No readings from {pretty(result['from'])} to {pretty(result['to'])}, so no plot was written.")
-            print_newest(result)
-    return result, text
+    return result, lambda: print_plot(result)
+
+
+def print_plot(result):
+    if result["file"]:
+        print(result["file"])
+    else:
+        print(f"No readings from {pretty(result['from'])} to {pretty(result['to'])}, so no plot was written.")
+        print_newest(result)
 
 
 def cmd_fetch(args, config, clock):
@@ -441,6 +463,72 @@ def run_worker(quiet, **request):
     return reply["ok"]
 
 
+# ------------------------------------------------------------- another machine
+
+def over_ssh(config, script, **streams):
+    """Run a shell script on the machine that has the database.
+
+    The script travels on stdin, so its quoting does not depend on the login shell there.
+    BatchMode makes ssh fail instead of asking for a password, which would block an agent.
+    """
+    host, port = config["remote"]
+    zone = os.environ.get("TZ") or "".join(re.findall(r"/zoneinfo[^/]*/(.+)", os.path.realpath("/etc/localtime")))
+    settings = {"ARANET4_REMOTE_HOST": host, "USE_LOCAL_TZ": str(not config["utc"]).lower(), **({"TZ": zone} if zone else {})}
+    exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in settings.items())
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
+               "-o", "LogLevel=ERROR", *(["-p", port] if port else []), host, "sh -s"]
+    try:
+        done = subprocess.run(command, input=f'export PATH="$HOME/.local/bin:$PATH" {exports}\n{script}\n'.encode(), **streams)
+    except FileNotFoundError:
+        raise CLIError(SETUP, "setup", f"The database is on {host}, but ssh is not installed here.")
+    if done.returncode == 255:  # ssh's own failure; aranet4 never exits with it
+        reason = (done.stderr or b"").decode(errors="replace").strip()
+        raise CLIError(REMOTE, "remote", f"No answer from {host}, which has the database. {reason}".strip())
+    if done.returncode == 127:
+        raise CLIError(SETUP, "setup", f"aranet4 is not installed on {host}. Link it in ~/.local/bin there.")
+    return done
+
+
+def forward(args, argv, config):
+    """Run the same command there, with its output, errors and exit code."""
+    words, skip = [], False
+    for word in argv:  # everything except --db, which brought us here
+        if not skip and word != "--db" and not word.startswith("--db="):
+            words.append(word)
+        skip = word == "--db" and not skip
+    sys.stdout.flush()
+    done = over_ssh(config, f"exec aranet4 {' '.join(map(shlex.quote, words))} </dev/null",
+                    stderr=subprocess.PIPE if args.json else None)
+    if done.stderr:
+        sys.stderr.write(done.stderr.decode(errors="replace"))
+    return done.returncode
+
+
+def forward_plot(args, config):
+    """Draw there, then bring the image here: one line of JSON, then the PNG."""
+    out = plot_file(args)
+    options = {"--day": args.day, "--last": args.last, "--from": args.start, "--to": args.to, "--device": args.device,
+               "--sensors": ",".join(args.sensors)}
+    words = " ".join(shlex.quote(f"{key}={value}") for key, value in options.items() if value)
+    done = over_ssh(config, f"""d=$(mktemp -d) || exit 1
+trap 'rm -rf "$d"' EXIT
+aranet4 plot "$d/plot.png" {words} --json </dev/null || exit
+if [ -f "$d/plot.png" ]; then cat "$d/plot.png"; fi""", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if done.returncode:
+        log = done.stderr.decode(errors="replace").strip()
+        try:
+            error = json.loads(log)
+        except ValueError:
+            error = {"error": "internal", "message": log or f"The plot failed there with status {done.returncode}."}
+        raise CLIError(done.returncode, error["error"], error["message"])
+    line, _, image = done.stdout.partition(b"\n")
+    result = json.loads(line)
+    if result["file"]:
+        out.write_bytes(image)
+        result["file"] = str(out)
+    return result, lambda: print_plot(result)
+
+
 # ------------------------------------------------------------------- arguments
 
 class Parser(argparse.ArgumentParser):
@@ -478,7 +566,7 @@ def build_parser():
         """Options accepted before or after the command."""
         group = argparse.ArgumentParser(add_help=False)
         group.add_argument("--json", action="store_true", default=default(False), help="print one JSON object")
-        group.add_argument("--db", metavar="PATH", default=default(None), help="database to use instead of the configured one")
+        group.add_argument("--db", metavar="PATH", default=default(None), help="database to use instead of the configured one; ssh://HOST runs the command there")
         group.add_argument("--utc", action="store_true", default=default(False), help="read and print times in UTC")
         return group
 
@@ -530,7 +618,12 @@ def main(argv):
         args = build_parser().parse_args(argv)
         config = load_config(args)
         try:
-            result, text = args.run(args, config, Clock(config["utc"]))
+            if not config["remote"] or args.command == "scan":
+                result, text = args.run(args, config, Clock(config["utc"]))
+            elif args.command == "plot":
+                result, text = forward_plot(args, config)
+            else:
+                return forward(args, argv, config)
         except sqlite3.Error as e:
             raise CLIError(DATABASE, "database", f"{config['db']}: {e}")
         if args.json:
@@ -540,10 +633,12 @@ def main(argv):
         sys.stdout.flush()
         return OK
     except CLIError as e:
+        host = os.environ.get("ARANET4_REMOTE_HOST")  # set when another machine sent the command here
+        message = f"On {host}: {e}" if host and e.exit_code != USAGE else str(e)
         if "--json" in argv:
-            print(json.dumps({"error": e.kind, "message": str(e)}, ensure_ascii=False), file=sys.stderr)
+            print(json.dumps({"error": e.kind, "message": message}, ensure_ascii=False), file=sys.stderr)
         else:
-            print(f"aranet4: {e}", file=sys.stderr)
+            print(f"aranet4: {message}", file=sys.stderr)
         return e.exit_code
 
 
