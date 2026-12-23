@@ -547,16 +547,17 @@ class Aranet4Manager:
             print(f"Database error: {str(e)}")
             return None
 
-    def _generate_plot(self, column_data, filepath=None):
+    def _generate_plot(self, column_data, filepath=None, show=False):
         """
         Generate a plot from column data.
 
         Args:
             column_data: Tuple of (column_names, rows)
-            filepath: where to save the png. Default: a new file in /tmp
+            filepath: where to save the png. Default: a new file in /tmp, or no file with show
+            show: open the plot in an interactive window and wait until it is closed
 
         Returns:
-            str: Path to saved plot or base64 encoded image
+            str: Path to saved plot, None if it was only shown
         """
         # Slow to import, and only plots need them.
         import matplotlib.pyplot as plt
@@ -604,7 +605,7 @@ class Aranet4Manager:
             plt.suptitle(f"Aranet4 {', '.join(selected_sensors)} - {date_range}")
             plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
 
-            if filepath is None:
+            if filepath is None and not show:
                 # Generate a unique filename
                 unique_id = str(uuid.uuid4())[:4]
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -612,7 +613,10 @@ class Aranet4Manager:
                 filepath = os.path.join("/tmp", filename)
 
             # Save the figure to disk
-            plt.savefig(filepath, format='png', dpi=100)
+            if filepath is not None:
+                plt.savefig(filepath, format='png', dpi=100)
+            if show:
+                plt.show()
             plt.close(fig)
 
             return filepath

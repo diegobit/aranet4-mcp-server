@@ -372,7 +372,14 @@ def cmd_stats(args, config, clock):
     return result, text
 
 
+SEVERAL_DEVICES = "The database has several devices. Choose one with --device."
+
+
 def plot_file(args):
+    if args.file is None:
+        if not args.show:
+            raise CLIError(USAGE, "usage", "Give a FILE.png, --show or both.")
+        return None
     out = Path(os.path.abspath(Path(args.file).expanduser()))
     if out.suffix.lower() != ".png":
         raise CLIError(USAGE, "usage", "The plot file must end in .png.")
@@ -386,23 +393,25 @@ def cmd_plot(args, config, clock):
     start, end = clock.span(args)
     with closing(Archive(config, clock, args.device)) as archive:
         if archive.several:
-            raise CLIError(USAGE, "usage", "The database has several devices. Choose one with --device.")
+            raise CLIError(USAGE, "usage", SEVERAL_DEVICES)
         rows = archive.rows("timestamp >= ? AND timestamp <= ?", [start, end], "ASC")
         result = {"file": None, "from": clock.show(start), "to": clock.show(end), **archive.newest(), "count": len(rows)}
     if rows:
         columns = [2 + list(SENSORS).index(s) for s in args.sensors]
-        result["file"] = run_worker(args.json, job="plot", file=str(out), utc=config["utc"],
-                                    columns=["timestamp", *(SENSORS[s][0] for s in args.sensors)],
-                                    rows=[[row[1], *(row[c] for c in columns)] for row in rows])["file"]
-
+        result["file"] = draw(args, config, out, [[row[1], *(row[c] for c in columns)] for row in rows])
     return result, lambda: print_plot(result)
+
+
+def draw(args, config, out, rows):
+    return run_worker(args.json, job="plot", file=out and str(out), show=args.show, utc=config["utc"],
+                      columns=["timestamp", *(SENSORS[s][0] for s in args.sensors)], rows=rows)["file"]
 
 
 def print_plot(result):
     if result["file"]:
         print(result["file"])
-    else:
-        print(f"No readings from {pretty(result['from'])} to {pretty(result['to'])}, so no plot was written.")
+    elif not result["count"]:
+        print(f"No readings from {pretty(result['from'])} to {pretty(result['to'])}, so there is no plot.")
         print_newest(result)
 
 
@@ -529,15 +538,19 @@ def forward(args, argv, config):
 
 
 def forward_plot(args, config):
-    """Draw there, then bring the image here: one line of JSON, then the PNG."""
+    """Draw there, then bring the image here: one line of JSON, then the PNG.
+
+    A window has to open on this machine, so with --show only the readings come from there.
+    """
     out = plot_file(args)
     options = {"--day": args.day, "--last": args.last, "--from": args.start, "--to": args.to, "--device": args.device,
                "--sensors": ",".join(args.sensors)}
     words = " ".join(shlex.quote(f"{key}={value}") for key, value in options.items() if value)
-    done = over_ssh(config, f"""d=$(mktemp -d) || exit 1
+    script = f"exec aranet4 range {words} --all --json </dev/null" if args.show else f"""d=$(mktemp -d) || exit 1
 trap 'rm -rf "$d"' EXIT
 aranet4 plot "$d/plot.png" {words} --json </dev/null || exit
-if [ -f "$d/plot.png" ]; then cat "$d/plot.png"; fi""", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if [ -f "$d/plot.png" ]; then cat "$d/plot.png"; fi"""
+    done = over_ssh(config, script, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if done.returncode:
         log = done.stderr.decode(errors="replace").strip()
         try:
@@ -547,7 +560,14 @@ if [ -f "$d/plot.png" ]; then cat "$d/plot.png"; fi""", stdout=subprocess.PIPE, 
         raise CLIError(done.returncode, error["error"], error["message"])
     line, _, image = done.stdout.partition(b"\n")
     result = json.loads(line)
-    if result["file"]:
+    if args.show:
+        if len(result["summary"]) > 1:
+            raise CLIError(USAGE, "usage", SEVERAL_DEVICES)
+        rows = [[datetime.fromisoformat(r["timestamp"]).timestamp(), *(r[s] for s in args.sensors)] for r in result["readings"]]
+        result = {"file": None, **{key: result[key] for key in ("from", "to", "newest", "newest_age_seconds", "count")}}
+        if rows:
+            result["file"] = draw(args, config, out, rows)
+    elif result["file"]:
         out.write_bytes(image)
         result["file"] = str(out)
     return result, lambda: print_plot(result)
@@ -628,8 +648,9 @@ def build_parser():
     size.add_argument("--all", action="store_true", help="print every reading")
     size.add_argument("--summary", action="store_true", help="print only the summary")
     add("stats", cmd_stats, "Print the database path, the devices, and the first and newest reading.")
-    add("plot", cmd_plot, "Draw a time range in a PNG file, replacing it if it exists.", span, choice).add_argument(
-        "file", metavar="FILE.png")
+    sub = add("plot", cmd_plot, "Draw a time range in a PNG file, replacing it if it exists, or in a window.", span, choice)
+    sub.add_argument("file", metavar="FILE.png", nargs="?")
+    sub.add_argument("--show", action="store_true", help="open an interactive window and wait until it is closed")
     add("fetch", cmd_fetch, "Read new data from the sensor over Bluetooth and save it in the database.")
     add("listen", cmd_listen, "Keep running and save each measurement when the sensor broadcasts it. Stop with Ctrl+C.")
     sub = add("scan", cmd_scan, "List nearby Aranet devices over Bluetooth. Writes nothing.")

@@ -10,7 +10,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
-os.environ["MPLBACKEND"] = "Agg"  # no window system needed
+
+class NoWindow(Exception):
+    pass
 
 
 def known(value):
@@ -58,8 +60,13 @@ def fetch(req):
 def plot(req):
     from aranet import Aranet4Manager
 
+    if req["show"]:
+        import matplotlib.pyplot as plt
+
+        if plt.get_backend().lower() == "agg":  # matplotlib falls back to it when it cannot open windows
+            raise NoWindow("matplotlib cannot open a window here. Without --show, the plot is saved in a file.")
     manager = Aranet4Manager("", "", ":memory:", not req["utc"])
-    out = manager._generate_plot((req["columns"], req["rows"]), req["file"])
+    out = manager._generate_plot((req["columns"], req["rows"]), req["file"], req["show"])
     if out != req["file"]:
         raise RuntimeError(out)
     return {"file": out}
@@ -71,6 +78,8 @@ def main():
     os.dup2(2, 1)
     req = json.load(sys.stdin)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+    if not req.get("show"):
+        os.environ["MPLBACKEND"] = "Agg"  # no window system needed
     try:
         import aranet
     except ImportError as e:
@@ -80,6 +89,8 @@ def main():
             out = {"ok": {"scan": scan, "fetch": fetch, "plot": plot}[req["job"]](req)}
         except sqlite3.Error as e:
             out = {"error": "database", "message": f"{req.get('db')}: {e}"}
+        except NoWindow as e:
+            out = {"error": "setup", "message": str(e)}
         except aranet.FetchError as e:
             out = {"error": "bluetooth", "message": str(e)}
         except Exception as e:
