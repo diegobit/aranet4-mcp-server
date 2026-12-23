@@ -2,8 +2,8 @@
 
 A small C reader for the local Aranet4 archive. It prints the latest or oldest N
 measurements as the same markdown table the `get_recent_data` MCP tool returns,
-without starting Python. It opens the database read-only: it never creates the
-file, the table or a journal, and it does not need the MCP server or `config.yaml`.
+without starting Python. It opens the database read-only: it never creates or
+changes the database file, and it does not need the MCP server or `config.yaml`.
 
 ## Build
 
@@ -70,6 +70,8 @@ what changes; the C reader is for scripts and shells.
 
 ## Limits
 
+- If you switch the archive to WAL mode (the server does not), SQLite itself creates
+  `-wal` and `-shm` files next to it on any read, including this one.
 - Output columns are fixed to all sensors; there is no `--sensors` option.
 - A BLOB value, or a timestamp that is not a number, is an error instead of the
   server's silent "No data found".

@@ -19,7 +19,8 @@ static const char usage[] =
     "  --utc      print UTC times (use_local_tz: false); default is local time\n"
     "  DATABASE   SQLite archive; defaults to $DB_PATH\n";
 
-// Python's repr(float): shortest round-trip digits, fixed notation for
+// Like Python's repr(float) for any sensor reading (a few extreme doubles can
+// get one more digit): shortest round-trip digits, fixed notation for
 // 1e-4 <= |v| < 1e16, scientific with a 2+ digit exponent otherwise.
 static void format_real(double v, char *out, size_t size) {
     if (isnan(v)) { snprintf(out, size, "nan"); return; }
@@ -187,7 +188,7 @@ int main(int argc, char **argv) {
     sqlite3_stmt *rows = NULL;
     sqlite3_value *device = NULL;
     int status = 1;
-    // Read-only: never creates the file, the table or a journal.
+    // Read-only: never creates or changes the database file.
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) goto error;
     sqlite3_busy_timeout(db, 5000);  // the fetch job may be committing
 

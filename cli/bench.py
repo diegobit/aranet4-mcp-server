@@ -41,7 +41,7 @@ def timed(fn, runs):
 
 with tempfile.TemporaryDirectory() as tmp:
     db = Path(tmp) / "snapshot.db"
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    src = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
     dst = sqlite3.connect(db)
     src.backup(dst)
     src.close()
