@@ -14,7 +14,7 @@ every option.
 | `latest`, `oldest`, `range`, `stats` | no | nothing, safe to run at any time |
 | `plot FILE.png` | no | the PNG only, replacing an existing file |
 | `scan` | yes, 5-15 s | nothing |
-| `fetch` | yes, about 10 s, longer the first time | new readings in the database |
+| `fetch` | yes, 10-20 s, longer after a long gap | new readings in the database |
 
 ## Which command answers the question
 
@@ -45,6 +45,7 @@ Every read returns `newest` and `newest_age_seconds` for the whole archive.
 - **Past period:** if `newest` is earlier than the end of the period, the answer covers only part of it. Say so.
 - **`fetch`:** run it when the user asks to update or save data. Otherwise offer it, because some
   databases are archives kept unchanged on purpose. Repeating it is safe: it never duplicates or changes stored readings.
+  The sensor remembers only recent weeks, so a longer gap in the archive cannot be filled completely.
 
 ## Exit codes
 

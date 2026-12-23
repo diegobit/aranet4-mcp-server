@@ -292,7 +292,7 @@ class Config(Case):
         self.make([])
         other = self.tmp / "other.yaml"
         other.write_text("db_path: fixture.db\n")
-        self.assertEqual(self.ok("stats", db=False, env={"ARANET4_CONFIG": str(other)})["database"], str(self.db.resolve()))
+        self.assertEqual(self.ok("stats", db=False, env={"ARANET4_CONFIG": str(other)})["database"], str(self.db))
         other.write_text("db_path:\n  - a\n")
         self.assertIn("line 2", self.fails(3, "config", "stats", env={"ARANET4_CONFIG": str(other)}))
         self.fails(3, "config", "stats", env={"ARANET4_CONFIG": str(self.tmp / "none.yaml")})
