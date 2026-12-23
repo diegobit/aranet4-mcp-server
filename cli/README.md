@@ -104,7 +104,8 @@ unchanged. No second archive is created here.
 
 Set `ARANET4_HTTP=TAILSCALE_IP:8765` on the machine running `aranet4 listen`, using its own Tailscale IPv4
 address. For systemd, put `Environment=ARANET4_HTTP=TAILSCALE_IP:8765` under `[Service]` in a drop-in and
-restart the service. HTTP is off by default. Only loopback and 100.64.0.0/10 addresses are accepted.
+restart the service. If the address is not available, for example because Tailscale is off, `listen` keeps saving
+measurements and tries again every 30 seconds. HTTP is off by default. Only loopback and 100.64.0.0/10 addresses are accepted.
 Anyone who can reach the port can read the data. Restrict access with Tailscale policies.
 
 `curl --noproxy '*' -fsS http://TAILSCALE_IP:8765/latest` returns the JSON of `latest -n 1 --json`.
