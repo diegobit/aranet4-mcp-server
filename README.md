@@ -1,10 +1,10 @@
-# aranet4-mcp-server
+# aranet4-archiver
 [![Verified on MseeP](https://mseep.ai/badge.svg)](https://mseep.ai/app/3beee758-1666-4c1f-a702-bf278a1874b1)
 
-MCP server to manage your Aranet4 CO2 sensor. Built upon [Aranet4-Python](https://github.com/Anrijs/Aranet4-Python).
+Command line tool and MCP server to archive and explore the data of your Aranet4 CO2 sensor. Built upon [Aranet4-Python](https://github.com/Anrijs/Aranet4-Python).
 
 > [!TIP]
-> For the standalone python version without MCP logic, see [aranet4-archiver](https://github.com/diegobit/aranet4-archiver?tab=readme-ov-file).
+> You don't need MCP to use it: see [Command line, without the server](#command-line-without-the-server).
 
 ![Example screenshot of the Aranet4 MCP Server running](img/claude-example-1.jpg)
 
@@ -24,8 +24,8 @@ An Aranet4 device already paired. The device uses BLE, so it won't be shown in r
 1. Clone repo:
 
     ```
-    git clone git@github.com:diegobit/aranet4-mcp-server.git`
-    cd aranet4-mcp-server
+    git clone git@github.com:diegobit/aranet4-archiver.git
+    cd aranet4-archiver
     ```
 
 2. Prepare environment:
@@ -40,7 +40,7 @@ An Aranet4 device already paired. The device uses BLE, so it won't be shown in r
       "command": "{{PATH_TO_UV}}", // run `which uv`
         "args": [
           "--directory",
-          "{{PATH_TO_SRC}}/aranet4-mcp-server/",
+          "{{PATH_TO_SRC}}/aranet4-archiver/",
           "run",
           "src/server.py"
         ]
@@ -87,6 +87,7 @@ ln -s "$PWD/cli/aranet4" ~/.local/bin/aranet4   # from the root of the checkout
 aranet4 latest -n 5
 aranet4 range --day yesterday --summary
 aranet4 plot co2.png --last 24h --sensors co2
+aranet4 plot --show --last 3d                   # interactive window
 aranet4 scan                                    # current values over Bluetooth, writes nothing
 aranet4 fetch                                   # saves new readings in the database
 ```
@@ -129,6 +130,6 @@ If you want your local db to always be updated, you can setup a launch agent (ma
 Alternatively, add this line to your crontab (`crontab -e`):
 
 ```
-0 */3 * * * cd /home/diego/code/aranet4-mcp-server && /home/diego/.local/share/mise/shims/uv run fetch-job.py
+0 */3 * * * cd /home/diego/code/aranet4-archiver && /home/diego/.local/share/mise/shims/uv run fetch-job.py
 ```
 

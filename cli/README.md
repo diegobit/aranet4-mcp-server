@@ -31,6 +31,7 @@ aranet4 range --day yesterday                        # readings, then minimum, m
 aranet4 range --last 7d --summary
 aranet4 range --from 2026-12-20T22:00 --to 2026-12-21T08:00 --all
 aranet4 plot co2.png --last 24h --sensors co2
+aranet4 plot --show --last 3d                        # interactive window, to zoom and pan
 aranet4 stats
 aranet4 scan                                         # Bluetooth, writes nothing
 aranet4 fetch                                        # Bluetooth, saves new readings
@@ -73,7 +74,7 @@ unchanged. No second archive is created here.
   `~/.ssh/config` are fine.
 - `fetch` uses the Bluetooth of `HOST` and saves there. `scan` always uses the Bluetooth of this machine, so current values
   are available even when `HOST` is off.
-- `plot` draws on `HOST` and saves the PNG here.
+- `plot` draws on `HOST` and saves the PNG here. With `--show` it draws here, so this machine needs `uv sync`.
 - Times follow the time zone and `use_local_tz` of this machine. `stats` shows `host`, and its paths are on that machine.
 - The MCP server and `fetch-job.py` do not support `ssh://`: they stop with an error and create nothing.
 

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,6 +68,19 @@ if os.environ.get("FAKE_BLE") and importlib.util.find_spec("aranet4"):
 '''
 
 
+# A matplotlib backend that records the call instead of opening a window.
+FAKE_WINDOW = '''
+import os
+from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas, FigureManagerBase as FigureManager
+from matplotlib import pyplot
+
+def show(*args, **kwargs):
+    points = [len(line.get_xdata()) for ax in pyplot.gcf().axes for line in ax.lines]
+    with open(os.environ["SHOWN"], "a") as f:
+        f.write(f"{points}\\n")
+'''
+
+
 def at(*parts):
     return int(datetime(*parts, tzinfo=timezone.utc).timestamp())
 
@@ -89,6 +103,12 @@ class Case(unittest.TestCase):
         clean.update({**ROME, "PYTHONDONTWRITEBYTECODE": "1", **({"DB_PATH": str(self.db)} if db else {}), **(env or {})})
         return subprocess.run([PYTHON, str(exe), *map(str, args)], capture_output=True, encoding="utf-8",
                               env=clean, cwd=cwd or self.tmp)
+
+    def window(self):
+        """Environment that replaces the plot window; its calls end in the file `shown`."""
+        (self.tmp / "window").mkdir()
+        (self.tmp / "window" / "fake_window.py").write_text(FAKE_WINDOW)
+        return {"PYTHONPATH": str(self.tmp / "window"), "MPLBACKEND": "module://fake_window", "SHOWN": str(self.tmp / "shown")}
 
     def ok(self, *args, **kwargs):
         done = self.run_cli(*args, "--json", **kwargs)
@@ -357,6 +377,17 @@ class Remote(Case):
         self.assertFalse((self.tmp / "no.png").exists())
         self.fails(2, "usage", "plot", "x.png", "--day", "noon", env=self.env)
 
+    def test_plot_window_opens_here(self):
+        env = {**self.env, **self.window()}
+        args = ("plot", "--show", "--day", "2026-12-01", "--sensors", "co2,humidity")
+        self.assertEqual(self.ok(*args, env=env), {**self.ok(*args, env={k: v for k, v in env.items() if k != "DB_PATH"}), "newest_age_seconds": unittest.mock.ANY})
+        self.assertEqual((self.tmp / "shown").read_text(), "[50, 50]\n" * 2)
+        self.assertEqual(self.ok("plot", "--show", "--day", "2020-01-01", env=env)["count"], 0)
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO measurements VALUES('b', ?, 20, 40, 1000, 500)", [at(2026, 12, 1)])
+        con.close()
+        self.assertIn("--device", self.fails(2, "usage", *args, env=env))
+
     def test_failures(self):
         (self.tmp / "down").touch()
         for args in (("latest",), ("plot", "x.png", "--day", "today")):
@@ -441,6 +472,16 @@ class Worker(Case):
         got = self.ok("plot", "co2.png", "--day", "2026-12-01", "--sensors", "co2")
         self.assertEqual((got["file"], got["count"]), (str(out.resolve()), 50))
         self.assertEqual(out.read_bytes()[:4], b"\x89PNG")
+
+    def test_plot_window(self):
+        self.make([("a", at(2026, 12, 1) + 300 * i, 20.0, 40, 1000.0, 500 + i) for i in range(50)])
+        env = self.window()
+        self.assertIsNone(self.ok("plot", "--show", "--day", "2026-12-01", "--sensors", "co2", env=env)["file"])
+        self.assertTrue(self.ok("plot", "--day", "2026-12-01", "x.png", "--show", env=env)["file"])
+        self.assertTrue((self.tmp / "x.png").exists())
+        self.assertEqual((self.tmp / "shown").read_text(), "[50]\n[50, 50, 50, 50]\n")
+        self.fails(2, "usage", "plot", "--day", "2026-12-01", env=env)
+        self.assertIn("window", self.fails(3, "setup", "plot", "--show", "--day", "2026-12-01", env={"MPLBACKEND": "agg"}))
 
     def test_plot_needs_one_device(self):
         self.make([(d, at(2026, 12, 1), 20.0, 40, 1000.0, 500) for d in ("a", "b")])

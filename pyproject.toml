@@ -1,7 +1,7 @@
 [project]
-name = "aranet4-mcp-server"
+name = "aranet4-archiver"
 version = "0.2.0"
-description = "Simple MCP server to manage your aranet4 device and local db."
+description = "Command line tool and MCP server to archive and explore Aranet4 sensor data."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
