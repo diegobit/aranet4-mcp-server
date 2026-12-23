@@ -1,10 +1,10 @@
 """Benchmark the indexed reads on a temporary snapshot of the real archive.
 
 The archive is opened read-only and copied with SQLite's backup API into a private
-temporary directory, which is removed at the end. Every timed output is compared
-with the original unfiltered query; only timings and row counts are printed.
+temporary directory, which is removed at the end. The server queries are compared with
+the original unfiltered query; only timings and row counts are printed.
 
-usage: ../.venv/bin/python bench.py [ARCHIVE]   (default: $DB_PATH or ~/aranet4.db)
+usage: uv run cli/bench.py [ARCHIVE]   (default: $DB_PATH or ~/aranet4.db)
 """
 import json
 import os
@@ -15,7 +15,6 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
-from itertools import permutations
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -23,7 +22,7 @@ sys.path.insert(0, str(here.parent / "src"))
 from aranet import Aranet4Manager  # noqa: E402
 
 source = Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.getenv("DB_PATH", "~/aranet4.db")))
-PY_RUNS, CLI_ROUNDS = 50, 4  # CLI: every ordering of the programs, 4 times, plus a warm-up round
+PY_RUNS, CLI_RUNS = 50, 15
 
 
 def median_ms(samples):
@@ -69,32 +68,19 @@ with tempfile.TemporaryDirectory() as tmp:
         python[name] = {"original_ms": median_ms(old_t), "indexed_ms": median_ms(new_t)}
 
     # Whole processes: start, query, format, print to a pipe.
-    current = ("import sys; sys.path.insert(0, sys.argv[1]); from aranet import Aranet4Manager; "
-               "print(Aranet4Manager('x', 'x', sys.argv[2], True).get_recent_data(limit=int(sys.argv[3])))")
+    through_server_code = ("import sys; sys.path.insert(0, sys.argv[1]); from aranet import Aranet4Manager; "
+                           "print(Aranet4Manager('x', 'x', sys.argv[2], True).get_recent_data(limit=20))")
+    programs = {
+        "aranet4 latest": [here / "aranet4", "latest", "--db", db],
+        "aranet4 latest -n 1000": [here / "aranet4", "latest", "-n", "1000", "--db", db],
+        "aranet4 range, 1 day": [here / "aranet4", "range", "--from", (end - timedelta(days=1)).isoformat(), "--db", db],
+        "aranet4 range --summary, 30 days": [here / "aranet4", "range", "--from", (end - timedelta(days=30)).isoformat(), "--summary", "--db", db],
+        "aranet4 stats": [here / "aranet4", "stats", "--db", db],
+        "python process, get_recent_data(limit=20)": [sys.executable, "-c", through_server_code, here.parent / "src", db],
+    }
     cli = {}
-    for n, oldest in ((20, False), (20, True), (1000, False)):
-        flags = ["-n", str(n)] + ["--oldest"] * oldest
-        programs = {
-            "aranet4-read": [here / "aranet4-read", *flags, db],
-            "aranet4-read-noprobe": [here / "aranet4-read-noprobe", *flags, db],
-        }
-        if not oldest:  # the server has no "oldest" query
-            programs["python get_recent_data"] = [sys.executable, "-c", current, here.parent / "src", db, str(n)]
-        order = "ASC" if oldest else "DESC"
-        ref = original._format_data_as_markdown(
-            (["timestamp", "temperature", "humidity", "pressure", "CO2"],
-             sqlite3.connect(db).execute(
-                 f"SELECT timestamp, temperature, humidity, pressure, CO2 FROM measurements "
-                 f"WHERE timestamp <= ? ORDER BY timestamp {order} LIMIT ?", (int(time.time()), n)).fetchall()),
-            timestamp_idx=0) + "\n"
-        samples = {k: [] for k in programs}
-        for seq in [tuple(programs)] + list(permutations(programs)) * CLI_ROUNDS:
-            for name in seq:
-                start = time.perf_counter()
-                out = subprocess.run(programs[name], capture_output=True, text=True, check=True).stdout
-                samples[name].append(time.perf_counter() - start)
-                assert out == ref, name
-        cli[f"{'oldest' if oldest else 'latest'} {n}"] = {k: median_ms(v[1:]) for k, v in samples.items()}
+    for name, command in programs.items():
+        cli[name] = median_ms(timed(lambda: subprocess.run(command, stdout=subprocess.PIPE, check=True), CLI_RUNS)[1])
 
     assert db.read_bytes() == before, "snapshot changed"
 

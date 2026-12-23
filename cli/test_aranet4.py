@@ -1,0 +1,366 @@
+"""Tests for the aranet4 command, on temporary fixtures. No Bluetooth and no real database.
+
+Run with the project's virtualenv, which provides matplotlib and bleak:
+
+    uv run cli/test_aranet4.py
+
+ARANET4_TEST_PYTHON selects the interpreter that runs the command itself, for example
+/usr/bin/python3 on macOS (3.9), while the parity checks keep using the virtualenv.
+"""
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "src"))
+from aranet import Aranet4Manager  # noqa: E402
+
+PYTHON = os.environ.get("ARANET4_TEST_PYTHON", sys.executable)
+SCHEMA = """CREATE TABLE measurements(device TEXT, timestamp INTEGER, temperature REAL,
+            humidity INTEGER, pressure REAL, CO2 INTEGER, PRIMARY KEY(device, timestamp))"""
+ROME = {"TZ": "Europe/Rome"}
+# Loaded at startup by the virtualenv's interpreter: replaces the Bluetooth calls with canned answers.
+FAKE_BLUETOOTH = '''
+import importlib.util, os
+if os.environ.get("FAKE_BLE") and importlib.util.find_spec("aranet4"):
+    import datetime, types
+    import aranet4, bleak
+    mode = os.environ["FAKE_BLE"]
+    calls = []
+
+    async def records(address, entry_filter, remove_empty):
+        print("library noise on stdout")
+        calls.append(address)
+        if mode == "fail" or (mode == "flaky" and len(calls) < 3):
+            raise OSError("device not found")
+        at = datetime.datetime(2026, 12, 1, 10, tzinfo=datetime.timezone.utc)
+        rows = [types.SimpleNamespace(date=at + datetime.timedelta(minutes=5 * i), temperature=20.5,
+                                      humidity=50, pressure=1000.5, co2=co2) for i, co2 in enumerate((600, -1, 610))]
+        return types.SimpleNamespace(value=rows)
+    aranet4.client._all_records = records
+
+    class Scanner:
+        def __init__(self, detection_callback):
+            self.found = detection_callback
+        async def start(self):
+            calls.append("scan")
+            if mode == "fail":
+                raise OSError("Bluetooth is off")
+            if mode == "none" or (mode == "flaky" and len(calls) < 3):
+                return
+            device = types.SimpleNamespace(name="Aranet4 TEST", address="AA:BB")
+            # flags 0x20: Smart Home integration on; then CO2, temperature, pressure, humidity...
+            import struct
+            raw = bytes([0x21, 19, 4, 1, 0, 0, 0, 0]) + struct.pack("<HHHBBBHH", 777, 410, 10105, 48, 90, 1, 300, 12) + bytes(1)
+            self.found(device, types.SimpleNamespace(rssi=-50, manufacturer_data={aranet4.Aranet4.MANUFACTURER_ID: raw}))
+        async def stop(self):
+            pass
+    bleak.BleakScanner = Scanner
+'''
+
+
+def at(*parts):
+    return int(datetime(*parts, tzinfo=timezone.utc).timestamp())
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.db = self.tmp / "fixture.db"
+
+    def make(self, rows, path=None):
+        with sqlite3.connect(path or self.db) as con:
+            con.execute(SCHEMA)
+            con.executemany("INSERT INTO measurements VALUES(?,?,?,?,?,?)", rows)
+        con.close()
+
+    def run_cli(self, *args, env=None, cwd=None, exe=HERE / "aranet4", db=True):
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("DB_PATH", "DEVICE_NAME", "DEVICE_MAC", "USE_LOCAL_TZ", "ARANET4_CONFIG")}
+        clean.update(ROME, PYTHONDONTWRITEBYTECODE="1", **({"DB_PATH": str(self.db)} if db else {}), **(env or {}))
+        return subprocess.run([PYTHON, str(exe), *map(str, args)], capture_output=True, encoding="utf-8",
+                              env=clean, cwd=cwd or self.tmp)
+
+    def ok(self, *args, **kwargs):
+        done = self.run_cli(*args, "--json", **kwargs)
+        self.assertEqual((done.returncode, done.stderr), (0, ""), args)
+        return json.loads(done.stdout)
+
+    def fails(self, code, kind, *args, **kwargs):
+        done = self.run_cli(*args, "--json", **kwargs)
+        self.assertEqual((done.returncode, done.stdout), (code, ""), (args, done.stderr))
+        error = json.loads(done.stderr)
+        self.assertEqual(error["error"], kind)
+        plain = self.run_cli(*args, **kwargs)
+        self.assertEqual((plain.returncode, plain.stdout), (code, ""))
+        self.assertIn("aranet4: ", plain.stderr)
+        self.assertNotIn("Traceback", plain.stderr)
+        return error["message"]
+
+
+class Reads(Case):
+    def setUp(self):
+        super().setUp()
+        self.t0 = at(2026, 10, 24, 22, 0)  # 00:00 in Rome, on the day the clocks go back
+        self.rows = [("caffè", self.t0 + 300 * i, 20 + i / 20, 40 + i % 7, 1000 + i / 10, 400 + i) for i in range(400)]
+        self.rows[5] = ("caffè", self.rows[5][1], None, 41, None, None)
+        self.future = ("caffè", int(time.time()) + 86400 * 365, 25.0, 50, 1000.0, 5000)
+
+    def test_latest_and_oldest(self):
+        self.make([*self.rows, self.future])
+        before = self.db.read_bytes()
+        latest = self.ok("latest", "-n", 3)
+        self.assertEqual([r["co2"] for r in latest["readings"]], [799, 798, 797])  # not the future one
+        self.assertEqual(latest["count"], 3)
+        self.assertEqual(latest["newest"], latest["readings"][0]["timestamp"])
+        self.assertAlmostEqual(latest["newest_age_seconds"], time.time() - self.rows[-1][1], delta=30)
+        self.assertEqual(self.ok("latest")["count"], 20)
+        oldest = self.ok("oldest", "-n", 6)["readings"]
+        self.assertEqual(oldest[0], {"timestamp": "2026-10-25T00:00:00+02:00", "device": "caffè", "co2": 400,
+                                     "temperature": 20.0, "humidity": 40, "pressure": 1000.0})
+        self.assertIsNone(oldest[5]["co2"])
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["fixture.db"])
+
+    def test_sensors(self):
+        self.make(self.rows)
+        row = self.ok("latest", "-n", 1, "--sensors", "CO2, humidity")["readings"][0]
+        self.assertEqual(list(row), ["timestamp", "device", "co2", "humidity"])
+        self.assertIn("unknown sensor", self.fails(2, "usage", "latest", "--sensors", "co2,radon"))
+
+    def test_same_rows_as_the_server(self):
+        """One device (index shortcut), several devices and a NULL device, against Aranet4Manager."""
+        extra = {"one": [], "several": [("studio", r[1] + 7, 19.5, 33, 990.0, 700) for r in self.rows[:50]],
+                 "null": [(None, self.rows[-1][1] + 60, 22.0, 35, 1001.0, 800)]}
+        columns = ("co2", "temperature", "humidity", "pressure")
+        for name, more in extra.items():
+            path = self.tmp / f"{name}.db"
+            self.make([*self.rows, self.future, *more], path)
+            manager = Aranet4Manager("", "", str(path), True)
+            original = Aranet4Manager("", "", str(path), True)
+            original._single_device = lambda cur: None  # the query without the shortcut
+            start, end = self.t0 + 1000, self.t0 + 90000
+
+            def plain(data):
+                return [(r["timestamp"], *(r[c] for c in columns)) for r in data["readings"]]
+
+            def server(rows):
+                return [(datetime.fromtimestamp(r[0], timezone.utc), r[4], *r[1:4]) for r in rows]
+
+            def parsed(rows):
+                return [(datetime.fromisoformat(r[0]).astimezone(timezone.utc), *r[1:]) for r in rows]
+
+            for n in (1, 20, 10000):
+                want = original.get_recent_data(limit=n, format="column_data")[1]
+                self.assertEqual(manager.get_recent_data(limit=n, format="column_data")[1], want)
+                self.assertEqual(parsed(plain(self.ok("latest", "-n", n, "--db", path))), server(want), (name, n))
+            moments = [datetime.fromtimestamp(t, timezone.utc).isoformat() for t in (start, end)]
+            want = original.get_data_by_timerange(*moments, limit=10**6, format="column_data")[1]
+            self.assertEqual(manager.get_data_by_timerange(*moments, limit=10**6, format="column_data")[1], want)
+            got = self.ok("range", "--from", moments[0], "--to", moments[1], "--all", "--db", path)
+            self.assertEqual(sorted(parsed(plain(got)), key=str), sorted(server(want), key=str), name)
+
+    def test_day_with_clock_change(self):
+        self.make(self.rows)
+        day = self.ok("range", "--day", "2026-10-25", "--summary")
+        self.assertEqual((day["from"], day["to"]), ("2026-10-25T00:00:00+02:00", "2026-10-25T23:59:59+01:00"))
+        self.assertEqual(day["count"], 300)  # 25 hours
+        self.assertNotIn("readings", day)
+        self.assertEqual(self.ok("range", "--day", "2026-10-25", "--utc")["from"], "2026-10-25T00:00:00+00:00")
+        self.assertEqual(self.ok("range", "--day", "2026-10-25", env={"USE_LOCAL_TZ": "false"})["count"], 288)
+
+    def test_summary(self):
+        self.make([("a", self.t0, 20.0, 40, 1000.0, 500), ("a", self.t0 + 300, 21.0, None, 1001.0, 900),
+                   ("a", self.t0 + 600, 22.0, 42, "n/a", 700)])
+        item = self.ok("range", "--from", "2026-10-25", "--to", "2026-10-25")["summary"][0]
+        self.assertEqual(item["co2"], {"min": 500, "min_at": "2026-10-25T00:00:00+02:00",
+                                       "max": 900, "max_at": "2026-10-25T00:05:00+02:00", "mean": 700.0})
+        self.assertEqual((item["humidity"]["mean"], item["pressure"]["mean"]), (41.0, 1000.5))
+
+    def test_range_limits(self):
+        self.make(self.rows)
+        span = ("range", "--from", "2026-10-25", "--to", "2026-10-27")
+        default = self.ok(*span)
+        self.assertEqual((default["count"], default["returned"], default["step"]), (400, 100, 4))
+        self.assertEqual(default["summary"][0]["co2"]["max"], 799)  # the summary ignores the limit
+        self.assertEqual(self.ok(*span, "--limit", 7)["returned"], 7)
+        self.assertEqual(self.ok(*span, "--all")["returned"], 400)
+
+    def test_thinning_keeps_every_device(self):
+        self.make([(d, self.t0 + 300 * i, 20.0, 40, 1000.0, 500) for i in range(100) for d in ("a", "b")])
+        got = self.ok("range", "--day", "2026-10-25", "--limit", 20)
+        self.assertEqual([r["device"] for r in got["readings"]].count("a"), 10)
+        self.assertEqual([(s["device"], s["count"]) for s in got["summary"]], [("a", 100), ("b", 100)])
+        only = self.ok("range", "--day", "2026-10-25", "--device", "b", "--limit", 20)
+        self.assertEqual({r["device"] for r in only["readings"]}, {"b"})
+        self.assertIn("'a', 'b'", self.fails(2, "usage", "latest", "--device", "c"))
+
+    def test_time_forms(self):
+        now = int(time.time())
+        self.make([("a", now - 60 * m, 20.0, 40, 1000.0, m) for m in (1, 30, 90, 60 * 50)])
+        self.assertEqual(self.ok("range", "--last", "2h")["count"], 3)
+        self.assertEqual(self.ok("range", "--last", "3d")["count"], 4)
+        self.assertEqual(self.ok("range", "--from", "2020-01-01", "--to", "now")["count"], 4)
+        for text in ("2026-12-22T10:00", "2026-12-22 10:00:00", "2026-12-22T09:00Z", "2026-12-22T10:00+0100", "2026-12-22T10:00:00+01:00"):
+            self.assertEqual(self.ok("range", "--from", text)["from"], "2026-12-22T10:00:00+01:00", text)
+        self.ok("range", "--day", "today")
+        self.ok("range", "--from", "yesterday", "--to", "today")
+
+    def test_empty_results_succeed(self):
+        self.make([])
+        for command in (("latest",), ("oldest",), ("range", "--day", "today"), ("stats",), ("plot", "x.png", "--day", "today"),
+                        ("latest", "--device", "a")):
+            data = self.ok(*command)
+            self.assertEqual((data["count"], data["newest"], data["newest_age_seconds"]), (0, None, None), command)
+            self.assertEqual(self.run_cli(*command).returncode, 0)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["fixture.db"])
+
+    def test_stats(self):
+        self.make([*self.rows, ("studio", self.t0 - 300, 19.0, 30, 990.0, 500)])
+        stats = self.ok("stats")
+        self.assertEqual((stats["count"], stats["first"], stats["database"]), (401, "2026-10-24T23:55:00+02:00", str(self.db)))
+        self.assertEqual([(d["device"], d["count"]) for d in stats["devices"]], [("caffè", 400), ("studio", 1)])
+
+    def test_text(self):
+        self.make(self.rows)
+        out = self.run_cli("latest", "-n", 2).stdout
+        self.assertEqual(out.splitlines()[0].split(), "Time CO2 ppm Temp °C Humidity % Pressure hPa".split())
+        self.assertIn("Newest reading in the database: 2026-10-26 08:15:00+01:00", out)
+        self.assertIn("400 readings, 100 shown", self.run_cli("range", "--from", "2026-10-25").stdout)
+
+    def test_usage_errors(self):
+        self.make(self.rows)
+        for args in ([], ["bogus"], ["latest", "-n", "0"], ["latest", "-n", "1;DROP"], ["range"], ["range", "--to", "now"],
+                     ["range", "--day", "today", "--last", "2h"], ["range", "--day", "today", "--to", "now"], ["range", "--day", "2026-13-01"],
+                     ["range", "--last", "2x"], ["range", "--from", "noon"], ["range", "--from", "now", "--to", "2020-01-01"],
+                     ["plot", "x.jpg", "--day", "today"], ["plot", "no/such/x.png", "--day", "today"], ["scan", "--duration", "0"]):
+            self.fails(2, "usage", *args)
+
+    def test_database_errors(self):
+        self.assertIn(str(self.db), self.fails(3, "no_database", "latest"))
+        self.assertFalse(self.db.exists())
+        sqlite3.connect(self.db).close()
+        self.db.touch()
+        self.fails(3, "no_database", "stats")
+        self.db.write_bytes(b"not a database, just text" * 100)
+        self.fails(5, "database", "latest")
+
+    def test_odd_path(self):
+        path = self.tmp / "a b?c#d%20.db"
+        self.make(self.rows, path)
+        self.assertEqual(self.ok("latest", "--db", path)["count"], 20)
+
+
+class Config(Case):
+    def install(self, text):
+        """A checkout elsewhere, reached through a symlink on PATH."""
+        (self.tmp / "repo" / "cli").mkdir(parents=True)
+        shutil.copy(HERE / "aranet4", self.tmp / "repo" / "cli" / "aranet4")
+        (self.tmp / "repo" / "config.yaml").write_text(text, encoding="utf-8")
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin" / "aranet4").symlink_to(self.tmp / "repo" / "cli" / "aranet4")
+        self.make([("a", at(2026, 1, 1), 20.0, 40, 1000.0, 500)], self.tmp / "repo" / "my data.db")
+
+    def stats(self, **kwargs):
+        return self.ok("stats", exe=self.tmp / "bin" / "aranet4", db=False, cwd="/", **kwargs)
+
+    def test_found_from_any_directory(self):
+        self.install("# comment\ndevice_name: 'it''s'  # note\ndevice_mac: \"XXX\"\ndb_path: my data.db\nuse_local_tz: false\n")
+        stats = self.stats()
+        self.assertEqual(stats["database"], str((self.tmp / "repo").resolve() / "my data.db"))
+        self.assertEqual((stats["configured_device"], stats["first"]), ("it's", "2026-01-01T00:00:00+00:00"))
+        self.assertEqual(self.stats(env={"USE_LOCAL_TZ": "true", "DEVICE_NAME": "x"})["configured_device"], "x")
+
+    def test_written_by_set_configuration(self):
+        import yaml
+        for name in ("caffè", "a: b # c", "yes", "12:30", "it's", 'quo"te', "back\\slash"):
+            shutil.rmtree(self.tmp / "repo", ignore_errors=True)
+            shutil.rmtree(self.tmp / "bin", ignore_errors=True)
+            self.install(yaml.dump({"db_path": "my data.db", "device_name": name, "device_mac": None, "use_local_tz": True}))
+            self.assertEqual(self.stats()["configured_device"], name)
+
+    def test_explicit_file_and_errors(self):
+        self.make([])
+        other = self.tmp / "other.yaml"
+        other.write_text("db_path: fixture.db\n")
+        self.assertEqual(self.ok("stats", db=False, env={"ARANET4_CONFIG": str(other)})["database"], str(self.db.resolve()))
+        other.write_text("db_path:\n  - a\n")
+        self.assertIn("line 2", self.fails(3, "config", "stats", env={"ARANET4_CONFIG": str(other)}))
+        self.fails(3, "config", "stats", env={"ARANET4_CONFIG": str(self.tmp / "none.yaml")})
+        other.write_text("device_mac: XXX\n")
+        self.assertIn("device_name and device_mac", self.fails(3, "config", "fetch", env={"ARANET4_CONFIG": str(other)}))
+
+
+class Worker(Case):
+    """fetch, scan and plot through the real worker process, with Bluetooth replaced."""
+
+    def setUp(self):
+        super().setUp()
+        fake = self.tmp / "fake"
+        fake.mkdir()
+        (fake / "sitecustomize.py").write_text(FAKE_BLUETOOTH)
+        self.env = {"PYTHONPATH": str(fake), "DEVICE_NAME": "a", "DEVICE_MAC": "AA:BB", "FAKE_BLE": "good"}
+
+    def test_fetch(self):
+        got = self.ok("fetch", env=self.env)  # creates the database, like the server does
+        self.assertEqual((got["added"], got["device"], got["reading"]["co2"]), (2, "a", 610))
+        self.assertEqual(got["newest"], "2026-12-01T11:10:00+01:00")
+        self.assertEqual(self.ok("fetch", env={**self.env, "FAKE_BLE": "flaky"})["added"], 0)
+        text = self.run_cli("fetch", env=self.env)
+        self.assertIn("Added 0 readings", text.stdout)
+        self.assertNotIn("noise", text.stdout)
+
+    def test_fetch_failure_leaves_the_database(self):
+        self.make([("a", at(2026, 1, 1), 20.0, 40, 1000.0, 500)])
+        before = self.db.read_bytes()
+        self.assertIn("device not found", self.fails(4, "bluetooth", "fetch", env={**self.env, "FAKE_BLE": "fail"}))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_server_fetch_tool_text(self):
+        """fetch_new_data shares its code with the command but keeps the text the MCP tool returns."""
+        script = ("import asyncio, sys; sys.path.insert(0, sys.argv[1]); from aranet import Aranet4Manager; "
+                  "print(asyncio.run(Aranet4Manager('a', 'AA:BB', sys.argv[2], True).fetch_new_data()))")
+
+        def fetched(mode):
+            env = {**os.environ, **ROME, **self.env, "FAKE_BLE": mode}
+            return subprocess.run([sys.executable, "-c", script, HERE.parent / "src", self.db], capture_output=True,
+                                  encoding="utf-8", env=env, check=True).stdout
+        good = fetched("good")
+        self.assertIn("Fetched 2 measurements in range: (beginning, ", good)
+        self.assertIn("# Fetched data\ndevice | timestamp | temperature | humidity | pressure | co2\n", good)
+        self.assertIn("a | 2026-12-01 11:10:00 +0100 | 20.5 | 50 | 1000.5 | 610", good)
+        failed = fetched("fail")
+        self.assertIn("Failed to fetch measurements from 'a' with mac 'AA:BB in range: (2026-12-01T11:10:00+01:00, ", failed)
+        self.assertIn("# Errors\ndevice not found\n\ndevice not found\n\ndevice not found", failed)
+
+    def test_scan(self):
+        got = self.ok("scan", "--duration", 1, env={**self.env, "FAKE_BLE": "flaky"})["devices"]
+        self.assertEqual((got[0]["address"], got[0]["reading"]["co2"], got[0]["reading"]["temperature"]), ("AA:BB", 777, 20.5))
+        self.assertEqual(self.ok("scan", "--duration", 1, "--attempts", 1, env={**self.env, "FAKE_BLE": "none"}), {"devices": []})
+        self.fails(4, "bluetooth", "scan", env={**self.env, "FAKE_BLE": "fail"})
+        self.assertFalse(self.db.exists())
+
+    def test_plot(self):
+        rows = [("a", at(2026, 12, 1) + 300 * i, 20.0, 40, 1000.0, 500 + i) for i in range(50)]
+        self.make(rows)
+        out = self.tmp / "co2.png"
+        got = self.ok("plot", "co2.png", "--day", "2026-12-01", "--sensors", "co2")
+        self.assertEqual((got["file"], got["count"]), (str(out.resolve()), 50))
+        self.assertEqual(out.read_bytes()[:4], b"\x89PNG")
+
+    def test_plot_needs_one_device(self):
+        self.make([(d, at(2026, 12, 1), 20.0, 40, 1000.0, 500) for d in ("a", "b")])
+        self.assertIn("--device", self.fails(2, "usage", "plot", "x.png", "--day", "2026-12-01"))
+
+
+if __name__ == "__main__":
+    unittest.main()
