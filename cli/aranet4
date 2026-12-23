@@ -2,7 +2,8 @@
 """Read the local Aranet4 archive and talk to the sensor. Requires Python 3.9+.
 
 Reads use only the standard library and open the database read-only. `fetch`, `scan` and
-`plot` need bleak and matplotlib, so they run _worker.py with the project's virtualenv.
+`plot` need bleak and matplotlib, so they run _worker.py with the project's virtualenv;
+`listen` becomes _listen.py there.
 With `db_path: ssh://HOST` the command runs on HOST, where the database is; only `scan` stays local.
 """
 import argparse
@@ -405,13 +406,18 @@ def print_plot(result):
         print_newest(result)
 
 
-def cmd_fetch(args, config, clock):
+def check_sensor(config):
+    """`fetch` and `listen` need a sensor, and a directory where they can create the database."""
     missing = [key for key, value in (("device_name", config["device"]), ("device_mac", config["address"])) if not value]
     if missing:
         raise CLIError(SETUP, "config", f"Set {' and '.join(missing)} in {config['file'] or REPO / 'config.yaml'}. "
                        "`aranet4 scan` shows the address of nearby sensors.")
     if not config["db"].parent.is_dir():
         raise CLIError(SETUP, "no_database", f"No directory {config['db'].parent} for the database.")
+
+
+def cmd_fetch(args, config, clock):
+    check_sensor(config)
     done = run_worker(args.json, job="fetch", device=config["device"], address=config["address"], db=str(config["db"]))
     clock.now = int(time.time())
     with closing(Archive(config, clock, config["device"])) as archive:
@@ -438,17 +444,35 @@ def cmd_scan(args, config, clock):
     return result, text
 
 
+def cmd_listen(args, config, clock):
+    check_sensor(config)
+    request = {"device": config["device"], "address": config["address"], "db": str(config["db"]),
+               "utc": config["utc"], "json": args.json}
+    python = project_python()
+    sys.stdout.flush()
+    try:  # replace this process, so that Ctrl+C, signals and the exit code need no forwarding
+        os.execvp(python[0], [*python, str(HERE / "_listen.py"), json.dumps(request)])
+    except FileNotFoundError:
+        raise no_virtualenv()
+
+
+def project_python():
+    names = (REPO / ".venv" / "bin" / "python", REPO / ".venv" / "Scripts" / "python.exe")
+    return next(([str(p)] for p in names if p.is_file()), ["uv", "run", "--frozen", "--project", str(REPO), "python"])
+
+
+def no_virtualenv():
+    return CLIError(SETUP, "setup", f"This command needs the project's virtualenv. Install uv and run `uv sync` in {REPO}.")
+
+
 def run_worker(quiet, **request):
     """Run one job of _worker.py. With `quiet`, its log is shown only inside an error."""
-    names = (REPO / ".venv" / "bin" / "python", REPO / ".venv" / "Scripts" / "python.exe")
-    python = next(([str(p)] for p in names if p.is_file()), None)
-    if not python:
-        python = ["uv", "run", "--frozen", "--project", str(REPO), "python"]
+    python = project_python()
     try:
         done = subprocess.run([*python, str(HERE / "_worker.py")], input=json.dumps(request).encode(),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE if quiet else None)
     except FileNotFoundError:
-        raise CLIError(SETUP, "setup", f"This command needs the project's virtualenv. Install uv and run `uv sync` in {REPO}.")
+        raise no_virtualenv()
     try:
         reply = json.loads(done.stdout)
     except ValueError:
@@ -607,6 +631,7 @@ def build_parser():
     add("plot", cmd_plot, "Draw a time range in a PNG file, replacing it if it exists.", span, choice).add_argument(
         "file", metavar="FILE.png")
     add("fetch", cmd_fetch, "Read new data from the sensor over Bluetooth and save it in the database.")
+    add("listen", cmd_listen, "Keep running and save each measurement when the sensor broadcasts it. Stop with Ctrl+C.")
     sub = add("scan", cmd_scan, "List nearby Aranet devices over Bluetooth. Writes nothing.")
     sub.add_argument("--duration", type=number(1, 60, float), default=5.0, metavar="S", help="seconds per scan (default: 5)")
     sub.add_argument("--attempts", type=number(1, 10), default=3, metavar="N", help="scans before giving up (default: 3)")
@@ -620,6 +645,9 @@ def main(argv):
         try:
             if not config["remote"] or args.command == "scan":
                 result, text = args.run(args, config, Clock(config["utc"]))
+            elif args.command == "listen":
+                host = config["remote"][0]
+                raise CLIError(SETUP, "config", f"The database is on {host}, so `aranet4 listen` has to run there.")
             elif args.command == "plot":
                 result, text = forward_plot(args, config)
             else:

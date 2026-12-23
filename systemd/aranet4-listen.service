@@ -1,0 +1,12 @@
+[Unit]
+Description=Save each Aranet4 measurement when the sensor broadcasts it
+
+[Service]
+ExecStart=%h/.local/bin/aranet4 listen
+Restart=on-failure
+RestartSec=30
+# Wrong arguments or configuration: restarting does not help.
+RestartPreventExitStatus=2 3
+
+[Install]
+WantedBy=default.target

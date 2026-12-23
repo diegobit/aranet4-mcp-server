@@ -81,7 +81,7 @@ Dockerfile is available. Remember to pass env variables or update `config.yaml`.
 [`cli/aranet4`](cli/README.md) does the same from a shell or a script: no MCP server, and nothing to build. It uses the same `config.yaml` and database.
 
 ```bash
-uv sync                                         # only needed by fetch, scan and plot
+uv sync                                         # only needed by fetch, listen, scan and plot
 ln -s "$PWD/cli/aranet4" ~/.local/bin/aranet4   # from the root of the checkout
 
 aranet4 latest -n 5
@@ -89,6 +89,7 @@ aranet4 range --day yesterday --summary
 aranet4 plot co2.png --last 24h --sensors co2
 aranet4 scan                                    # current values over Bluetooth, writes nothing
 aranet4 fetch                                   # saves new readings in the database
+aranet4 listen                                  # keeps running and saves each measurement as it is taken
 ```
 
 Add `--json` for machine-readable output. Options, JSON fields and exit codes are in [cli/README.md](cli/README.md).
@@ -99,11 +100,28 @@ Coding agents can use it through the skill in [`skills/aranet4-cli`](skills/aran
 ln -s "$PWD/skills/aranet4-cli" ~/.claude/skills/aranet4-cli
 ```
 
-## Automatic data fetch job
+## Keep the database up to date
 
-If you want your local db to always be updated, you can setup a launch agent (macOS), a systemd timer (Linux) or a cronjob that fetches data automatically every few hours.
+There are two ways. One is enough.
 
-### macOS (launchd)
+- **Listen:** `aranet4 listen` keeps running and saves each measurement a second or two after the sensor takes it. It only listens to what the sensor already broadcasts, and connects to it only to recover missing readings. It needs "Smart Home integration" on in the Aranet app.
+- **Fetch:** a job connects to the sensor every few hours and downloads the new readings, so the database is up to a few hours behind.
+
+### Listen, on Linux (systemd user service)
+
+With `aranet4` linked in `~/.local/bin` as [above](#command-line-without-the-server):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp systemd/aranet4-listen.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now aranet4-listen.service
+journalctl --user -u aranet4-listen.service -f    # one line per measurement
+```
+
+To keep it running without an open login session, enable lingering with `loginctl enable-linger $USER`.
+
+### Fetch, on macOS (launchd)
 
 1. Configure absolute paths in `com.diegobit.aranet4-fetch.plist`.
 2. Install LaunchAgent:
@@ -112,7 +130,7 @@ If you want your local db to always be updated, you can setup a launch agent (ma
    launchctl load ~/Library/LaunchAgents/com.diegobit.aranet4-fetch.plist
    ```
 
-### Linux (systemd user timer)
+### Fetch, on Linux (systemd user timer)
 
 1. Configure absolute paths in `systemd/aranet4-fetch.service`.
 2. Install and enable the timer:
@@ -124,7 +142,7 @@ If you want your local db to always be updated, you can setup a launch agent (ma
    ```
    The fetch runs once on activation and then every 3 hours, catching up on runs missed while the machine was off. To keep it running without an open login session, enable lingering with `loginctl enable-linger $USER`.
 
-### Linux (cron)
+### Fetch, on Linux (cron)
 
 Alternatively, add this line to your crontab (`crontab -e`):
 

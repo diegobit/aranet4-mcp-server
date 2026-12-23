@@ -1,12 +1,12 @@
 # aranet4 command
 
-Reads the local archive and talks to the sensor, without the MCP server or any other running process.
+Reads the local archive and talks to the sensor, without the MCP server.
 It uses the same `config.yaml` and database as the server.
 
 ## Install
 
 ```bash
-uv sync                                       # only needed by fetch, scan and plot
+uv sync                                       # only needed by fetch, listen, scan and plot
 mkdir -p ~/.local/bin
 ln -s "$PWD/cli/aranet4" ~/.local/bin/aranet4   # run it from the root of the checkout
 aranet4 stats
@@ -34,6 +34,7 @@ aranet4 plot co2.png --last 24h --sensors co2
 aranet4 stats
 aranet4 scan                                         # Bluetooth, writes nothing
 aranet4 fetch                                        # Bluetooth, saves new readings
+aranet4 listen                                       # Bluetooth, saves each measurement until you stop it
 ```
 
 - `range` and `plot` take `--day`, `--last` or `--from` with an optional `--to`. A date alone is the start of
@@ -41,18 +42,39 @@ aranet4 fetch                                        # Bluetooth, saves new read
 - `range` prints at most about 100 evenly spaced readings; change it with `--limit N` or `--all`. The summary
   always uses every reading.
 - With several devices, readings and summaries cover all of them unless you pass `--device NAME`.
-- Reads open the database read-only and never create it. Only `fetch` writes to it, and it skips readings already stored.
+- Reads open the database read-only and never create it. Only `fetch` and `listen` write to it, and they skip readings already stored.
+- `fetch` starts from the first gap of the last week, or from the newest stored reading if there is none.
 - `scan` tries 3 times, because a 5-second scan sometimes misses a sensor in range. Measurements appear only if
   "Smart Home integration" is on in the Aranet app.
-- On macOS, the app that runs `fetch` or `scan` needs the Bluetooth permission.
+- On macOS, the app that runs `fetch`, `listen` or `scan` needs the Bluetooth permission.
+
+### listen
+
+```console
+$ aranet4 listen
+2026-12-23 22:56:55+01:00  CO2 1284 ppm  20.5 °C  53 %  1022.9 hPa  battery 31 %  signal -63 dBm
+2026-12-23 23:01:55+01:00  CO2 1251 ppm  20.5 °C  53 %  1022.9 hPa  battery 31 %  signal -58 dBm
+```
+
+About once a second the sensor broadcasts its current values, their age and the measurement interval, whether or not anyone
+listens. `listen` turns the radio on 2 seconds before the next measurement is due, saves it, and sleeps until the next one.
+Every broadcast corrects the timing, so it follows the sensor's clock and a changed interval.
+
+- **Missing readings:** at the start, and whenever a measurement was missed, it connects once and runs a `fetch` to fill the gap from the
+  sensor's memory. It does not ask again for readings the sensor no longer has. If the connection fails, it waits an hour.
+- **Sensor not heard:** it tries again after 30 seconds, then less and less often, and stops with exit code 4 after 15 minutes. The
+  [systemd service](../README.md#keep-the-database-up-to-date) then starts it again.
+- With `--json` it prints one object per measurement, with `battery`, `rssi` and `added`. Notes go to stderr as `{"note": "..."}`.
+- It has to run on the machine that has the database, so it refuses `ssh://`.
+- `Smart Home integration` must be on in the Aranet app.
 
 ## Configuration
 
 | Setting | Environment variable, wins over the file | `config.yaml` |
 |---|---|---|
 | Database | `DB_PATH` (or `--db PATH`, which wins over both) | `db_path` |
-| Device name, used by `fetch` | `DEVICE_NAME` | `device_name` |
-| Bluetooth address, used by `fetch` | `DEVICE_MAC` | `device_mac` |
+| Device name, used by `fetch` and `listen` | `DEVICE_NAME` | `device_name` |
+| Bluetooth address, used by `fetch` and `listen` | `DEVICE_MAC` | `device_mac` |
 | Local or UTC times | `USE_LOCAL_TZ` (or `--utc`) | `use_local_tz` |
 
 The file is `config.yaml` in the checkout that the symlink points to, from any working directory.
@@ -79,7 +101,7 @@ unchanged. No second archive is created here.
 
 ## Output
 
-Text by default. With `--json`, one JSON object on stdout; errors are `{"error": "...", "message": "..."}` on stderr.
+Text by default. With `--json`, one JSON object on stdout (`listen` prints one per measurement); errors are `{"error": "...", "message": "..."}` on stderr.
 
 ```console
 $ aranet4 range --day 2026-12-01 --sensors co2 --limit 2 --json
@@ -101,14 +123,14 @@ $ aranet4 range --day 2026-12-01 --sensors co2 --limit 2 --json
 | `1` | `internal` | Unexpected error |
 | `2` | `usage` | Wrong arguments |
 | `3` | `config`, `no_database`, `setup` | Configuration file, database path or virtualenv to fix |
-| `4` | `bluetooth` | The sensor or the Bluetooth adapter did not answer; nothing was written |
+| `4` | `bluetooth` | The sensor or the Bluetooth adapter did not answer; `fetch` wrote nothing |
 | `5` | `database` | SQLite error, for example a locked or damaged file |
 | `6` | `remote` | The machine in `db_path: ssh://HOST` did not answer |
 
 ## Speed
 
-`aranet4` is one file that reads with Python's standard library. pandas, matplotlib and bleak load only for `fetch`,
-`scan` and `plot`, in a separate process (`_worker.py`) that runs in the project's virtualenv.
+`aranet4` is one file that reads with Python's standard library. bleak loads only for `fetch`, `listen` and
+`scan`, pandas and matplotlib only for `plot`, in a separate process (`_worker.py`, `_listen.py`) that runs in the project's virtualenv.
 
 With one device, reads filter on it so SQLite takes N rows straight from the `(device, timestamp)` primary key instead of
 sorting the whole table. The server's `get_recent_data` and `get_data_by_timerange` do the same.

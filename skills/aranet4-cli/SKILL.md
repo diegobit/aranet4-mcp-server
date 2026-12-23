@@ -15,6 +15,9 @@ every option.
 | `plot FILE.png` | no | the PNG only, replacing an existing file |
 | `scan` | yes, 5-15 s | nothing |
 | `fetch` | yes, 10-20 s, longer after a long gap | new readings in the database |
+| `listen` | yes, never ends | each new measurement, until stopped |
+
+Do not run `listen` to answer a question: it is the background service that keeps the archive current.
 
 The archive can be on another machine (`db_path: ssh://HOST`). Commands and output are the same; `host` in `stats` names
 that machine, and database and configuration paths are there. `scan` still uses the Bluetooth of the machine you are on.
@@ -39,7 +42,8 @@ aranet4 stats --json                                              # database pat
 
 ## Is the data fresh?
 
-The archive only grows when `fetch` runs, by hand or on a schedule (every 3 hours in the documented setup).
+The archive grows while `aranet4 listen` runs as a service, a few seconds after each measurement (usually every 5 minutes), or
+when `fetch` runs, by hand or on a schedule.
 Every read returns `newest` and `newest_age_seconds` for the whole archive.
 
 - **Current value:** if `newest_age_seconds` is above 900, run `aranet4 scan --json` and use

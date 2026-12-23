@@ -1,7 +1,11 @@
-import os
 import asyncio
+import logging
+import os
+import sys
+
 import yaml
-from src.aranet import Aranet4Manager
+
+from src.aranet import Aranet4Manager, FetchError
 
 if __name__ == "__main__":
     with open("config.yaml", "r") as f:
@@ -14,4 +18,8 @@ if __name__ == "__main__":
         use_local_tz=config["use_local_tz"]
     )
 
-    asyncio.run(aranet4_db.fetch_new_data(verbose=True))
+    try:
+        asyncio.run(aranet4_db.store_new_data(verbose=True))
+    except FetchError as e:
+        logging.error(e)
+        sys.exit(1)  # so that systemd, launchd or cron report the failure

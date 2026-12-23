@@ -51,8 +51,8 @@ def fetch(req):
     from aranet import Aranet4Manager
 
     manager = Aranet4Manager(req["device"], req["address"], req["db"], True)
-    result = asyncio.run(manager.store_new_data())
-    return {"fetched": len(result["column_data"][1]), "added": result["added"]}
+    result = asyncio.run(manager.store_new_data(interval=req.get("interval")))
+    return {"added": result["added"]}
 
 
 def plot(req):
