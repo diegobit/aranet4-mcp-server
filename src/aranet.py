@@ -2,15 +2,16 @@ import asyncio
 import logging
 import os
 import sqlite3
+import statistics
+import time
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import aranet4
 from aranet4.client import Aranet4Advertisement
 from bleak import BleakScanner
-import matplotlib.pyplot as plt
-import pandas as pd
 import tzlocal
 
 logging.basicConfig(
@@ -18,6 +19,11 @@ logging.basicConfig(
     level=logging.INFO,
     datefmt='%Y-%m-%d %H:%M:%S'
 )
+
+
+# How far back a fetch looks for missing readings. The sensor's clock gains about 20 s a day, so
+# the times rebuilt from its memory for older readings no longer line up with the stored ones.
+GAP_LOOKBACK = 7 * 86400
 
 
 class InvalidDateFormat(Exception):
@@ -254,17 +260,62 @@ class Aranet4Manager:
             print(f"Error getting last timestamp for {device_name}: {e}")
             return None
 
-    async def store_new_data(self, num_retries: int = 3, verbose: bool = False) -> dict:
+    def find_gaps(self, interval: float | None = None) -> list[tuple[int, int]]:
+        """
+        Return the (before, after) timestamps around each run of missing readings of the last week.
+
+        Args:
+            interval: seconds between two measurements. Default: the usual distance in the database
+        """
+        now = int(time.time())
+        with closing(sqlite3.connect(self.db_path)) as con:
+            # Start from the last reading before the week, to see a gap that began earlier.
+            stamps = [row[0] for row in con.execute(
+                """
+                SELECT timestamp FROM measurements
+                WHERE device = :device AND timestamp <= :now AND timestamp >= COALESCE(
+                    (SELECT MAX(timestamp) FROM measurements WHERE device = :device AND timestamp < :since), 0)
+                ORDER BY timestamp
+                """,
+                {"device": self.device_name, "now": now, "since": now - GAP_LOOKBACK},
+            )]
+        pairs = list(zip(stamps, stamps[1:]))
+        if not pairs:
+            return []
+        interval = interval or statistics.median(after - before for before, after in pairs)
+        return [(before, after) for before, after in pairs if after - before > 1.5 * interval]
+
+    def save_readings(self, rows: list[tuple], interval: float) -> list[tuple]:
+        """
+        Store (device, timestamp, temperature, humidity, pressure, co2) rows and return the new ones.
+
+        The sensor gives the age of a measurement in whole seconds, so the same measurement can come
+        back with a timestamp one or two seconds away. A reading closer than half an interval to a
+        stored one is the same measurement, and the stored one stays.
+        """
+        near = (int(interval) - 1) // 2
+        with closing(sqlite3.connect(self.db_path)) as con, con:
+            return [row for row in rows if con.execute(
+                """
+                INSERT OR IGNORE INTO measurements SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM measurements WHERE device = ? AND timestamp BETWEEN ? AND ?)
+                """,
+                (*row, row[0], row[1] - near, row[1] + near),
+            ).rowcount]
+
+    async def store_new_data(self, num_retries: int = 3, verbose: bool = False, interval: float | None = None) -> dict:
         """
         Fetch the data stored in the embedded Aranet4 device memory and store it in the local database.
+        Starts from the first gap of the last week, or from the last stored reading if there is none.
 
         Args:
             num_retries: Number of retry attempts if fetching fails. Default = 3
             verbose: whether to log events. To be set for the background job
+            interval: seconds between two measurements, to recognise gaps. See find_gaps
 
         Returns:
-            dict with "column_data" (columns, rows read from the device), "added" (rows that were
-            not in the database yet) and "message" (one-line summary)
+            dict with "column_data" (columns, rows that were not in the database yet), "added" (how
+            many they are) and "message" (one-line summary)
 
         Raises:
             FetchError: the device could not be read. The database is unchanged.
@@ -277,6 +328,9 @@ class Aranet4Manager:
         }
 
         last_timestamp = self.get_last_timestamp(self.device_name)
+        gaps = self.find_gaps(interval)
+        if gaps:
+            last_timestamp = datetime.fromtimestamp(gaps[0][0], tz=timezone.utc).astimezone(ZoneInfo(self.local_timezone))
         if last_timestamp:
             entry_filter['start'] = last_timestamp
             range_start = entry_filter['start'].isoformat()
@@ -312,28 +366,23 @@ class Aranet4Manager:
 
             data.append((
                 self.device_name,
-                entry.date.timestamp(),
+                int(entry.date.timestamp()),
                 entry.temperature,
                 entry.humidity,
                 entry.pressure,
                 entry.co2
             ))
+        # The library spaces the readings evenly, so the first two give the sensor's interval.
+        dates = [entry.date.timestamp() for entry in history.value[:2]]
+        data = self.save_readings(data, dates[1] - dates[0] if len(dates) == 2 else 60)
         column_data = (columns, data)
-
-        with sqlite3.connect(self.db_path) as con:
-            cur = con.cursor()
-            cur.executemany(
-                'INSERT OR IGNORE INTO measurements VALUES(?, ?, ?, ?, ?, ?)', data
-            )
-            con.commit()
-            added = con.total_changes
 
         fetch_msg = f"Fetched {len(data)} measurements in range: ({range_start}, {range_end}) and added to local sqlite db."
 
         if verbose:
             logging.info(fetch_msg)
 
-        return {"column_data": column_data, "added": added, "message": fetch_msg}
+        return {"column_data": column_data, "added": len(data), "message": fetch_msg}
 
     async def fetch_new_data(self, num_retries: int = 3, verbose: bool = False) -> str:
         """
@@ -509,6 +558,10 @@ class Aranet4Manager:
         Returns:
             str: Path to saved plot or base64 encoded image
         """
+        # Slow to import, and only plots need them.
+        import matplotlib.pyplot as plt
+        import pandas as pd
+
         try:
             column_names, rows = column_data
             df = pd.DataFrame(rows, columns=column_names)

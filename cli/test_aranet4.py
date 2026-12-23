@@ -10,6 +10,7 @@ ARANET4_TEST_PYTHON selects the interpreter that runs the command itself, for ex
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src"))
-from aranet import Aranet4Manager  # noqa: E402
+from aranet import GAP_LOOKBACK, Aranet4Manager  # noqa: E402
 
 PYTHON = os.environ.get("ARANET4_TEST_PYTHON", sys.executable)
 SCHEMA = """CREATE TABLE measurements(device TEXT, timestamp INTEGER, temperature REAL,
@@ -64,6 +65,48 @@ if os.environ.get("FAKE_BLE") and importlib.util.find_spec("aranet4"):
         async def stop(self):
             pass
     bleak.BleakScanner = Scanner
+
+    # Modes that start with "live": a sensor that measures every 4 seconds and broadcasts 10 times a second.
+    if mode.startswith("live"):
+        import asyncio, struct, time
+        STEP = 4
+
+        async def records(address, entry_filter, remove_empty):
+            with open(os.environ["FAKE_LOG"], "a") as log:
+                log.write("connected\\n")
+            if mode == "live-refuse":
+                raise OSError("device not found")
+            newest = int(time.time()) // STEP * STEP
+            first = 40 if mode == "live" else 0  # how many past measurements are in its memory
+            start = entry_filter["start"].timestamp()
+            return types.SimpleNamespace(value=[types.SimpleNamespace(
+                date=datetime.datetime.fromtimestamp(newest - STEP * i, datetime.timezone.utc),
+                temperature=20.5, humidity=48, pressure=1010.5,
+                co2=700 if newest - STEP * i >= start else -1) for i in range(first, -1, -1)])
+        aranet4.client._all_records = records
+
+        class Live(Scanner):
+            async def start(self):
+                self.task = asyncio.create_task(self.broadcast())
+            async def stop(self):
+                self.task.cancel()
+            async def broadcast(self):
+                started = time.time()
+                while True:
+                    now = time.time()
+                    age = int(now) % STEP
+                    if mode == "live-stale" and now - started < 1.5:
+                        age = 1  # a remembered broadcast, repeated: its age stays the same
+                    flags = 0x01 if mode == "live-mute" else 0x21
+                    co2 = 9999 if mode == "live-stale" and now - started < 1.5 else 800
+                    raw = bytes([flags, 19, 4, 1, 0, 0, 0, 0]) + struct.pack("<HHHBBBHH", co2, 410, 10105, 48, 90, 1, STEP, age) + bytes(1)
+                    for address in ("CC:DD", "aa:bb"):
+                        if address == "CC:DD":
+                            other = raw.replace(struct.pack("<H", co2), struct.pack("<H", 5555), 1)
+                        self.found(types.SimpleNamespace(name="Aranet4 TEST", address=address), types.SimpleNamespace(
+                            rssi=-50, manufacturer_data={aranet4.Aranet4.MANUFACTURER_ID: other if address == "CC:DD" else raw}))
+                    await asyncio.sleep(0.1)
+        bleak.BleakScanner = Live
 '''
 
 
@@ -445,6 +488,151 @@ class Worker(Case):
     def test_plot_needs_one_device(self):
         self.make([(d, at(2026, 12, 1), 20.0, 40, 1000.0, 500) for d in ("a", "b")])
         self.assertIn("--device", self.fails(2, "usage", "plot", "x.png", "--day", "2026-12-01"))
+
+
+class Gaps(Case):
+    """Which stored readings a fetch asks for again, and which ones it adds."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = int(time.time())
+        self.manager = Aranet4Manager("a", "AA:BB", str(self.db), True)  # creates the table
+
+    def save(self, *minutes_ago, device="a"):
+        rows = [(device, self.now - 60 * m, 20.0, 40, 1000.0, 500) for m in minutes_ago]
+        return len(self.manager.save_readings(rows, 300))
+
+    def gaps(self, interval=None):
+        return [((self.now - a) // 60, (self.now - b) // 60) for a, b in self.manager.find_gaps(interval)]
+
+    def test_find(self):
+        self.assertEqual(self.gaps(), [])
+        self.save(60)
+        self.assertEqual(self.gaps(), [])
+        self.save(*range(0, 60, 5), *range(75, 100, 5))
+        self.save(*range(60, 76), device="another")
+        self.assertEqual(self.gaps(), [(75, 60)])
+        self.assertEqual(self.gaps(1000), [])
+        self.save(65, 70)
+        self.assertEqual(self.gaps(), [])
+
+    def test_only_the_last_week(self):
+        week = GAP_LOOKBACK // 60
+        self.save(week + 500, week + 100, week + 95, 10, 5, 0)  # only the gap that reaches into the week counts
+        self.assertEqual(self.gaps(300), [(week + 95, 10)])
+
+    def test_same_measurement_is_saved_once(self):
+        self.save(10, 5)
+        rows = [("a", self.now - 300 + shift, 20.0, 40, 1000.0, 500) for shift in (-2, -1, 0, 1, 2)]
+        self.assertEqual(self.manager.save_readings(rows, 300), [])
+        self.assertEqual(self.manager.save_readings([("a", self.now, 20.0, 40, 1000.0, 500)] * 2, 300)[0][1], self.now)
+        self.assertEqual(self.save(5, device="b"), 1)
+        self.assertEqual(self.manager.save_readings([("a", self.now + 60, 20.0, 40, 1000.0, 500)], 60)[0][1], self.now + 60)
+
+
+class Listen(Case):
+    """aranet4 listen, with a sensor that measures every 4 seconds."""
+
+    def start(self, mode="live", rows=(), *args):
+        fake = self.tmp / "fake"
+        fake.mkdir()
+        (fake / "sitecustomize.py").write_text(FAKE_BLUETOOTH)
+        self.log = self.tmp / "connections.log"
+        self.log.touch()
+        self.make(rows)
+        env = {**os.environ, **ROME, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(fake), "FAKE_LOG": str(self.log), "FAKE_BLE": mode,
+               "DB_PATH": str(self.db), "DEVICE_NAME": "a", "DEVICE_MAC": "AA:BB"}
+        process = subprocess.Popen([PYTHON, str(HERE / "aranet4"), "listen", "--json", *args], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(lambda: (process.kill(), process.communicate()))
+        return process
+
+    def stop(self, process):
+        process.send_signal(signal.SIGINT)
+        _, notes = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 130, notes)
+        self.assertNotIn("Traceback", notes)
+        return [json.loads(line)["note"] for line in notes.splitlines()]
+
+    def stored(self):
+        with sqlite3.connect(self.db) as con:
+            return con.execute("SELECT timestamp, CO2, temperature, humidity, pressure FROM measurements ORDER BY timestamp").fetchall()
+
+    def test_saves_every_measurement(self):
+        process = self.start()
+        lines = [json.loads(process.stdout.readline()) for _ in range(3)]
+        self.assertEqual(self.stop(process), [])
+        times = [int(datetime.fromisoformat(line["timestamp"]).timestamp()) for line in lines]
+        self.assertEqual([b - a for a, b in zip(times, times[1:])], [4, 4])
+        self.assertEqual({t % 4 for t in times}, {0})
+        self.assertEqual({k: lines[0][k] for k in ("device", "co2", "temperature", "humidity", "pressure", "battery", "rssi", "added")},
+                         {"device": "a", "co2": 800, "temperature": 20.5, "humidity": 48, "pressure": 1010.5, "battery": 90, "rssi": -50, "added": True})
+        self.assertEqual(self.stored(), [(t, 800, 20.5, 48, 1010.5) for t in times])
+        self.assertEqual(self.log.read_text(), "")  # it never connected to the sensor
+
+    def test_ignores_a_repeated_broadcast(self):
+        process = self.start("live-stale")
+        self.assertEqual([json.loads(process.stdout.readline())["co2"] for _ in range(2)], [800, 800])
+        self.stop(process)
+
+    def test_recovers_missing_readings(self):
+        old = int(time.time()) // 4 * 4 - 80
+        process = self.start(rows=[("a", old + 1, 20.0, 40, 1000.0, 500)])  # one second off, like real readings
+        for _ in range(3):
+            process.stdout.readline()
+        notes = self.stop(process)
+        self.assertEqual(self.log.read_text(), "connected\n")
+        self.assertIn("Readings are missing after", notes[0])
+        times = [row[0] for row in self.stored()]
+        self.assertEqual(times[0], old + 1)
+        self.assertEqual({b - a for a, b in zip(times[1:], times[2:])}, {4})
+        self.assertEqual(times[1], old + 4)
+
+    def test_asks_once_for_readings_that_are_gone(self):
+        for mode, note in (("live-forgot", "no longer has"), ("live-refuse", "trying again in 60 minutes: ")):
+            with self.subTest(mode):
+                self.tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, self.tmp)
+                self.db = self.tmp / "fixture.db"
+                process = self.start(mode, [("a", int(time.time()) - 80, 20.0, 40, 1000.0, 500)])
+                self.assertTrue(all(json.loads(process.stdout.readline())["added"] for _ in range(3)))
+                notes = self.stop(process)
+                self.assertEqual(len(notes), 2, notes)
+                self.assertIn(note, notes[1])
+
+    def test_stops_with_an_explanation(self):
+        process = self.start("live", ())
+        process.stdout.readline()
+        self.stop(process)
+        env = {"DEVICE_NAME": "a", "DEVICE_MAC": "AA:BB"}
+        self.assertIn("has to run there", self.fails(3, "config", "listen", env={**env, "DB_PATH": "ssh://box"}))
+        empty = self.tmp / "empty.yaml"
+        empty.touch()
+        self.assertIn("device_name", self.fails(3, "config", "listen", env={"ARANET4_CONFIG": str(empty)}))
+        self.db.write_bytes(b"not a database, just text" * 100)
+        self.fails(5, "database", "listen", env=env)
+
+    def test_smart_home_integration_off(self):
+        out, notes = self.start("live-mute").communicate(timeout=40)
+        self.assertEqual((out, json.loads(notes)["error"]), ("", "setup"))
+        self.assertIn("Smart Home", notes)
+
+
+class Job(Case):
+    def test_fetch_job_reports_failure(self):
+        """fetch-job.py runs from the checkout and must tell systemd or cron that it failed."""
+        root = self.tmp / "repo"
+        (root / "src").mkdir(parents=True)
+        for name in ("fetch-job.py", "src/aranet.py"):
+            shutil.copy(HERE.parent / name, root / name)
+        (root / "config.yaml").write_text(f"device_name: a\ndevice_mac: AA:BB\ndb_path: {self.db}\nuse_local_tz: true\n")
+        (root / "sitecustomize.py").write_text(FAKE_BLUETOOTH)
+        for mode, code in (("good", 0), ("fail", 1)):
+            done = subprocess.run([sys.executable, "fetch-job.py"], cwd=root, capture_output=True, encoding="utf-8",
+                                  env={**os.environ, "PYTHONPATH": str(root), "FAKE_BLE": mode})
+            self.assertEqual(done.returncode, code, done.stderr)
+        self.assertIn("device not found", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":
