@@ -10,3 +10,7 @@ wheels/
 .venv
 
 config_bk/
+
+# C reader build outputs
+cli/aranet4-read
+cli/aranet4-read-noprobe

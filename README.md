@@ -76,6 +76,14 @@ Dockerfile is available. Remember to pass env variables or update `config.yaml`.
 
   For both, ask to receive a plot to have it generated and displayed.
 
+## Command-line reader in C
+
+[`cli/aranet4-read`](cli/README.md) prints the latest or oldest N measurements from the local db, in the same format as `get_recent_data`, in a few milliseconds and without Python. It opens the db read-only.
+
+```bash
+cd cli && make && ./aranet4-read -n 20 ~/aranet4.db
+```
+
 ## Automatic data fetch job
 
 If you want your local db to always be updated, you can setup a launch agent (macOS), a systemd timer (Linux) or a cronjob that fetches data automatically every few hours.
