@@ -83,6 +83,23 @@ class Aranet4Manager:
             """)
             con.commit()
 
+    @staticmethod
+    def _single_device(cur) -> str | None:
+        """
+        Return the only device in the table, or None if there are several devices,
+        a NULL device or no rows. Filtering on it lets SQLite read rows already sorted
+        from the (device, timestamp) primary key instead of scanning and sorting the
+        whole table. Call it inside the same transaction as the query it filters.
+        """
+        first, same = cur.execute(
+            """
+            SELECT first, first IS last FROM (
+                SELECT (SELECT device FROM measurements ORDER BY device LIMIT 1) AS first,
+                       (SELECT device FROM measurements ORDER BY device DESC LIMIT 1) AS last)
+            """
+        ).fetchone()
+        return first if first is not None and same else None
+
     def _format_data_as_markdown(self, column_data, timestamp_idx):
         """
         Format database query results as markdown table.
@@ -328,15 +345,19 @@ class Aranet4Manager:
             # Connect and query
             with sqlite3.connect(self.db_path) as con:
                 cur = con.cursor()
+                cur.execute("BEGIN")  # one snapshot for the probe and the query
+                device = self._single_device(cur)
 
                 query = f"""
                     SELECT {columns}
                     FROM measurements
-                    WHERE timestamp <= ?
+                    WHERE {"device = ? AND " if device is not None else ""}timestamp <= ?
                     ORDER BY timestamp DESC
                     LIMIT ?
                     """
                 params = [int(end_time.timestamp()), limit]
+                if device is not None:
+                    params.insert(0, device)
 
                 rows = cur.execute(query, params).fetchall()
 
@@ -401,14 +422,18 @@ class Aranet4Manager:
             # Connect and query
             with sqlite3.connect(self.db_path) as con:
                 cur = con.cursor()
+                cur.execute("BEGIN")  # one snapshot for the probe and the query
+                device = self._single_device(cur)
 
                 query = f"""
                     SELECT {columns}
                     FROM measurements
-                    WHERE timestamp >= ? AND timestamp <= ?
+                    WHERE {"device = ? AND " if device is not None else ""}timestamp >= ? AND timestamp <= ?
                     ORDER BY timestamp
                     """
                 params = [int(start_time_utc.timestamp()), int(end_time_utc.timestamp())]
+                if device is not None:
+                    params.insert(0, device)
 
                 rows = cur.execute(query, params).fetchall()
 
