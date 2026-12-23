@@ -58,6 +58,25 @@ aranet4 fetch                                        # Bluetooth, saves new read
 The file is `config.yaml` in the checkout that the symlink points to, from any working directory.
 `ARANET4_CONFIG=/path/to/file.yaml` selects another one. A relative `db_path` is relative to the file.
 
+### Database on another machine
+
+If one machine collects the data, the others can use its database over SSH:
+
+```yaml
+db_path: ssh://HOST        # or ssh://USER@HOST:PORT
+```
+
+The command then runs on `HOST`, with the database and configuration there, and its output, errors and exit code come back
+unchanged. No second archive is created here.
+
+- `HOST` needs `aranet4` in `~/.local/bin` or on its `PATH`. `ssh HOST` must work without a password prompt; aliases in
+  `~/.ssh/config` are fine.
+- `fetch` uses the Bluetooth of `HOST` and saves there. `scan` always uses the Bluetooth of this machine, so current values
+  are available even when `HOST` is off.
+- `plot` draws on `HOST` and saves the PNG here.
+- Times follow the time zone and `use_local_tz` of this machine. `stats` shows `host`, and its paths are on that machine.
+- The MCP server and `fetch-job.py` do not support `ssh://`: they stop with an error and create nothing.
+
 ## Output
 
 Text by default. With `--json`, one JSON object on stdout; errors are `{"error": "...", "message": "..."}` on stderr.
@@ -84,6 +103,7 @@ $ aranet4 range --day 2026-12-01 --sensors co2 --limit 2 --json
 | `3` | `config`, `no_database`, `setup` | Configuration file, database path or virtualenv to fix |
 | `4` | `bluetooth` | The sensor or the Bluetooth adapter did not answer; nothing was written |
 | `5` | `database` | SQLite error, for example a locked or damaged file |
+| `6` | `remote` | The machine in `db_path: ssh://HOST` did not answer |
 
 ## Speed
 
@@ -94,7 +114,7 @@ With one device, reads filter on it so SQLite takes N rows straight from the `(d
 sorting the whole table. The server's `get_recent_data` and `get_data_by_timerange` do the same.
 
 Medians in milliseconds on 183,726 readings from one device (Intel Core Ultra 9 185H, Arch Linux, Python 3.14).
-`uv run cli/bench.py` reproduces them on a temporary snapshot.
+`uv run cli/bench.py` reproduces them on a temporary snapshot. With `ssh://HOST`, add the time of an SSH connection.
 
 | Whole process | ms |
 |---|---:|
@@ -112,5 +132,5 @@ Medians in milliseconds on 183,726 readings from one device (Intel Core Ultra 9 
 ## Tests
 
 ```bash
-uv run cli/test_aranet4.py    # fixtures only: no Bluetooth, no real database
+uv run cli/test_aranet4.py    # fixtures only: no Bluetooth, no real database, no SSH connection
 ```

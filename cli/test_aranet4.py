@@ -86,7 +86,7 @@ class Case(unittest.TestCase):
     def run_cli(self, *args, env=None, cwd=None, exe=HERE / "aranet4", db=True):
         clean = {k: v for k, v in os.environ.items()
                  if k not in ("DB_PATH", "DEVICE_NAME", "DEVICE_MAC", "USE_LOCAL_TZ", "ARANET4_CONFIG")}
-        clean.update(ROME, PYTHONDONTWRITEBYTECODE="1", **({"DB_PATH": str(self.db)} if db else {}), **(env or {}))
+        clean.update({**ROME, "PYTHONDONTWRITEBYTECODE": "1", **({"DB_PATH": str(self.db)} if db else {}), **(env or {})})
         return subprocess.run([PYTHON, str(exe), *map(str, args)], capture_output=True, encoding="utf-8",
                               env=clean, cwd=cwd or self.tmp)
 
@@ -300,6 +300,88 @@ class Config(Case):
         self.assertIn("device_name and device_mac", self.fails(3, "config", "fetch", env={"ARANET4_CONFIG": str(other)}))
 
 
+class Remote(Case):
+    """db_path: ssh://HOST, with an ssh that runs the script on this machine in a clean environment."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("bin", "home/.local/bin"):
+            (self.tmp / name).mkdir(parents=True)
+        self.script(self.tmp / "bin" / "ssh", f"""
+            echo "$@" >> {self.tmp}/ssh.log
+            [ -e {self.tmp}/down ] && {{ echo "connect: timed out" >&2; exit 255; }}
+            exec env -i HOME={self.tmp}/home PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 sh -s""")
+        self.installed = self.tmp / "home/.local/bin/aranet4"
+        self.config = self.tmp / "there.yaml"
+        self.config.write_text("device_name: a\ndb_path: fixture.db\n")
+        self.script(self.installed, f"""
+            export ARANET4_CONFIG={self.config}
+            exec {PYTHON} {HERE}/aranet4 "$@" """)
+        self.make([("a", at(2026, 12, 1) + 300 * i, 20.0, 40, 1000.0, 500 + i) for i in range(50)])
+        self.env = {"DB_PATH": "ssh://me@box:2222", "PATH": f"{self.tmp}/bin:{os.environ['PATH']}"}
+
+    def script(self, path, text):
+        path.write_text("#!/bin/sh\n" + text)
+        path.chmod(0o755)
+
+    def test_same_output_as_there(self):
+        for args in (("latest", "-n", 3), ("oldest", "--sensors", "co2"), ("range", "--day", "2026-12-01"),
+                     ("range", "--day", "2020-01-01"), ("latest", "--device", "it's \\ $HOME `x`"), ("latest", "-n", "0")):
+            here, there = self.run_cli(*args), self.run_cli(*args, env=self.env)
+            self.assertEqual((there.returncode, there.stderr), (here.returncode, here.stderr), args)
+            self.assertEqual(there.stdout.split("Newest")[0], here.stdout.split("Newest")[0], args)
+        self.assertIn("-p 2222 me@box sh -s", (self.tmp / "ssh.log").read_text())
+        self.assertIn("BatchMode=yes", (self.tmp / "ssh.log").read_text())
+
+    def test_json_errors_and_host(self):
+        stats = self.ok("stats", env=self.env)
+        self.assertEqual((stats["host"], stats["database"], stats["count"]), ("me@box", str(self.db), 50))
+        self.assertIsNone(self.ok("stats")["host"])
+        self.assertEqual(self.ok("stats", "--db", "ssh://box", db=False, env={"PATH": self.env["PATH"]})["host"], "box")
+        self.assertIn("No device 'b'", self.fails(2, "usage", "latest", "--device", "b", env=self.env))
+        self.db.unlink()
+        self.assertIn("On me@box: No database", self.fails(3, "no_database", "latest", env=self.env))
+
+    def test_times_follow_this_machine(self):
+        for zone, offset in (("Asia/Tokyo", "+09:00"), ("America/New_York", "-05:00")):
+            self.assertIn(offset, self.ok("latest", env={**self.env, "TZ": zone})["newest"])
+        self.assertIn("+00:00", self.ok("latest", env={**self.env, "USE_LOCAL_TZ": "false"})["newest"])
+        self.assertIn("+00:00", self.ok("latest", "--utc", env=self.env)["newest"])
+
+    def test_plot_arrives_here(self):
+        got = self.ok("plot", "co2.png", "--day", "2026-12-01", "--sensors", "co2", env=self.env)
+        self.assertEqual((got["file"], got["count"]), (str((self.tmp / "co2.png").resolve()), 50))
+        image = (self.tmp / "co2.png").read_bytes()
+        self.assertEqual((image[:4], image[-8:-4]), (b"\x89PNG", b"IEND"))
+        self.assertIsNone(self.ok("plot", "no.png", "--day", "2020-01-01", env=self.env)["file"])
+        self.assertFalse((self.tmp / "no.png").exists())
+        self.fails(2, "usage", "plot", "x.png", "--day", "noon", env=self.env)
+
+    def test_failures(self):
+        (self.tmp / "down").touch()
+        for args in (("latest",), ("plot", "x.png", "--day", "today")):
+            self.assertIn("No answer from me@box", self.fails(6, "remote", *args, env=self.env))
+        (self.tmp / "down").unlink()
+        self.config.write_text("db_path: ssh://elsewhere\n")
+        self.assertIn("ssh://elsewhere", self.fails(3, "config", "latest", env=self.env))
+        self.installed.unlink()
+        self.assertIn("not installed on me@box", self.fails(3, "setup", "latest", env=self.env))
+        for bad in ("ssh://", "ssh://-oProxyCommand=x", "ssh://box/data.db", "ssh://a b"):
+            self.fails(3, "config", "latest", env={**self.env, "DB_PATH": bad})
+
+    def test_server_creates_nothing(self):
+        """The MCP server and fetch-job.py cannot open such a path, so they never start a second archive."""
+        before = sorted(self.tmp.iterdir())
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                Aranet4Manager("", "", "ssh://box", True)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(sorted(self.tmp.iterdir()), before)
+
+
 class Worker(Case):
     """fetch, scan and plot through the real worker process, with Bluetooth replaced."""
 
@@ -348,6 +430,9 @@ class Worker(Case):
         self.assertEqual(self.ok("scan", "--duration", 1, "--attempts", 1, env={**self.env, "FAKE_BLE": "none"}), {"devices": []})
         self.fails(4, "bluetooth", "scan", env={**self.env, "FAKE_BLE": "fail"})
         self.assertFalse(self.db.exists())
+
+    def test_scan_stays_local(self):
+        self.assertEqual(len(self.ok("scan", "--duration", 1, env={**self.env, "DB_PATH": "ssh://box"})["devices"]), 1)
 
     def test_plot(self):
         rows = [("a", at(2026, 12, 1) + 300 * i, 20.0, 40, 1000.0, 500 + i) for i in range(50)]

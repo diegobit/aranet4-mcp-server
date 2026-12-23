@@ -1,11 +1,11 @@
 ---
 name: aranet4-cli
-description: Answer questions about room air (CO2, temperature, humidity, pressure) from the user's Aranet4 sensor with the local `aranet4` command. Use for current values, a past day or period, minimums, averages and peaks, plots, database statistics, or saving new sensor data. Replaces the Aranet4 MCP server tools.
+description: Answer questions about room air (CO2, temperature, humidity, pressure) from the user's Aranet4 sensor with the `aranet4` command. Use for current values, a past day or period, minimums, averages and peaks, plots, database statistics, or saving new sensor data. Replaces the Aranet4 MCP server tools.
 ---
 
 # Aranet4 CLI
 
-`aranet4` reads a local SQLite archive of sensor readings. There is no server. Pass `--json`: one
+`aranet4` reads a SQLite archive of sensor readings. There is no server. Pass `--json`: one
 JSON object on stdout, errors as `{"error", "message"}` on stderr. `aranet4 COMMAND --help` lists
 every option.
 
@@ -15,6 +15,9 @@ every option.
 | `plot FILE.png` | no | the PNG only, replacing an existing file |
 | `scan` | yes, 5-15 s | nothing |
 | `fetch` | yes, 10-20 s, longer after a long gap | new readings in the database |
+
+The archive can be on another machine (`db_path: ssh://HOST`). Commands and output are the same; `host` in `stats` names
+that machine, and database and configuration paths are there. `scan` still uses the Bluetooth of the machine you are on.
 
 ## Which command answers the question
 
@@ -57,5 +60,6 @@ Every read returns `newest` and `newest_age_seconds` for the whole archive.
 | `3` | Configuration or setup | Report the message, which names the file or path to fix. Do not edit the configuration or point `--db` elsewhere unless asked. |
 | `4` | Bluetooth failed after the built-in retries | Nothing was written. Retry once. Then say that the sensor is out of range, busy or Bluetooth is off, and use stored data. |
 | `5` | Database error | If it is locked, a fetch is probably saving: retry once. Otherwise report it. Never repair or delete the database. |
+| `6` | The machine with the archive did not answer | Retry once. Then say that history is unavailable because that machine is unreachable. `scan` still works for current values. If this happened during `fetch`, the data may have been saved; repeating it is safe. |
 
 If `aranet4` is not found, try `~/.local/bin/aranet4`, then `cli/aranet4` in the checkout.
