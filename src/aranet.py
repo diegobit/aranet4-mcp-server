@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import aranet4
+from aranet4.client import Aranet4Advertisement
+from bleak import BleakScanner
 import matplotlib.pyplot as plt
 import pandas as pd
 import tzlocal
@@ -142,21 +144,30 @@ class Aranet4Manager:
             raise InvalidSensorType(f"Invalid sensor type in '{sensors}'. Valid options are: {', '.join(valid_options)} or 'all'")
         return cleaned
 
-    async def scan_devices(self) -> dict:
+    async def scan_devices(self, duration: float = 5.0) -> dict:
         discovered_devices = {}
 
-        def on_device_found(advertisement):
-            if advertisement.device.address not in discovered_devices:
-                discovered_devices[advertisement.device.address] = advertisement
-            else:
-                # Update with newer data if available
-                if advertisement.readings:
-                    discovered_devices[advertisement.device.address] = advertisement
+        def on_device_found(device, ad_data):
+            raw_mfr = (ad_data.manufacturer_data or {}).get(aranet4.Aranet4.MANUFACTURER_ID)
+            if not raw_mfr or len(raw_mfr) < 5:
+                return
 
-        scanner = aranet4.Aranet4Scanner(on_device_found)
+            adv = Aranet4Advertisement(device, ad_data)
+            addr = device.address
+            if addr not in discovered_devices:
+                discovered_devices[addr] = adv
+            elif adv.readings or not discovered_devices[addr].readings:
+                discovered_devices[addr] = adv
+
+        scanner = BleakScanner(detection_callback=on_device_found)
         await scanner.start()
-        await asyncio.sleep(5)  # Scan for 5 seconds
-        await scanner.stop()
+        try:
+            await asyncio.sleep(duration)
+        finally:
+            try:
+                await scanner.stop()
+            except Exception as e:
+                logging.warning(f"Error stopping BLE scanner: {e}")
 
         return discovered_devices
 
